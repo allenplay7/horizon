@@ -434,6 +434,7 @@ pub fn put_body(w: &mut W, body: &PlayerMotion) {
         hurt_log: _,
         attack_log: _,
         border,
+        spawn_protection: _,
         collision_exclusions,
         collision_reads: _,
         inside_quiet: _,
@@ -872,11 +873,13 @@ pub fn put_restart(w: &mut W, restart: &Restart) {
     let Restart {
         at,
         kept_motion,
+        flying,
         ended,
         changed,
     } = *restart;
     w.three(at);
     w.bool(kept_motion);
+    w.opt(flying, W::bool);
     w.u64(ended);
     w.u64(changed);
 }
@@ -885,6 +888,7 @@ pub fn get_restart(r: &mut R) -> Result<Restart> {
     Ok(Restart {
         at: r.three()?,
         kept_motion: r.bool()?,
+        flying: r.opt(R::bool)?,
         ended: r.u64()?,
         changed: r.u64()?,
     })
@@ -1108,6 +1112,7 @@ pub fn put_replay(w: &mut W, replay: &Replay) {
         slid,
         gross_from,
         gross_quiet,
+        air_hover_ticks,
         lag_credit,
         lag_drift,
         launch,
@@ -1137,6 +1142,7 @@ pub fn put_replay(w: &mut W, replay: &Replay) {
     w.f64(*slid);
     w.opt(*gross_from, W::vec3);
     w.u8(*gross_quiet);
+    w.u8(*air_hover_ticks);
     w.u32(*lag_credit);
     w.bool(*lag_drift);
     w.opt(*launch, |w, l| {
@@ -1179,6 +1185,7 @@ pub fn get_replay(r: &mut R, mut template: PlayerMotion) -> Result<Replay> {
     let slid = r.f64()?;
     let gross_from = r.opt(R::vec3)?;
     let gross_quiet = r.u8()?;
+    let air_hover_ticks = r.u8()?;
     let lag_credit = r.u32()?;
     let lag_drift = r.bool()?;
     let launch = r.opt(|r| {
@@ -1218,6 +1225,7 @@ pub fn get_replay(r: &mut R, mut template: PlayerMotion) -> Result<Replay> {
         slid,
         gross_from,
         gross_quiet,
+        air_hover_ticks,
         lag_credit,
         lag_drift,
         launch,

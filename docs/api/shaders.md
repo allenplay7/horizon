@@ -89,6 +89,9 @@ solid_materials = [10]     # optional: [[materials]] ids drawn into the map whol
 option = "shadows"         # optional: drawn while this option is not 0 (else always); off, there is no shadow pass
 resolution_option = "shadow_resolution"   # optional: an int, or a choice of numbers, whose value replaces resolution
 distance_option = "shadow_distance"       # optional: the same for distance
+# With the Shadow Cache option on and neither [vertex] nor [displacement], the terrain's map is kept while the light,
+# the scene and the camera hold still, and only entities draw again; frame.light_direction and shadow_view_proj then
+# move in steps of 0.25 degrees of the sky's angle, so a running day keeps it for about 0.8 s at a time.
 
 [[post]]                   # full-screen passes, in the order they run (12 at most)
 file = "post/grade.wgsl"
@@ -213,9 +216,8 @@ keeps drawing. What a pack works with:
 - **`[entity]`**, `fn entity(input: EntityInput) -> Surface`: the lit colour of what is no block terrain (entities,
   block entities, dropped and framed items, particles; `input.kind` says which), from its texture, tint, vanilla's
   shade and hurt flash, its light and a normal, with the material stage's shadow maps and coloured lights. It returns
-  the material stage's `Surface`, so a pack lights both with one function. The game draws entities, block
-  entities and items through it so far (`kind` 0, 1 and 2); particles and the first-person hand keep Horizon's
-  lighting until later releases, and the reference lists what stays Horizon's.
+  the material stage's `Surface`, so a pack lights both with one function. The game draws every
+  `kind` through it (0 to 4), the hand under `blend = "gamma"`; the reference lists what stays Horizon's.
 - **`[frame] primaries`**: `"bt709"` (the default) or `"bt2020"`, the primaries of every colour a stage reads or
   returns. BT.2020 holds colours outside sRGB, which HDR displays show. It needs `blend = "linear"`. `Frame` says
   which in `primaries`, with that space's luminance weights in `luminance`, after `black_level`. `"bt2020"` passes
@@ -251,7 +253,7 @@ file = "tonemap.wgsl"
 file = "material.wgsl"
 coverage = "engine"        # optional: engine (default) or pack, when the material cuts its own holes
 
-[entity]                   # optional: the colour of entities, block entities and items (particles and the hand later)
+[entity]                   # optional: the colour of entities, block entities, items and particles
 file = "entity.wgsl"
 coverage = "engine"        # optional: engine (default) or pack, when the stage cuts or fades entities itself
 surface = true             # optional, default false: the stage gets `set_surface`, and `surface_at` reads entities too
@@ -313,13 +315,23 @@ when 0.2 went on by default ([hdr-linear-light.md](../design/hdr-linear-light.md
 
 ## Not there yet
 
-An overlay showing what each pass draws (F3 already shows what each costs), and items and particles drawn through a
-pack: shader API 0.2's `[entity]` stage has their kinds, and the game draws entities and block entities through it,
-but still lights dropped and framed items and particles itself. Block entities kept on the GPU (chests, banners) cast
-no shadow into a pack's shadow map yet, and the first-person hand has no stage.
+An overlay showing what each pass draws (F3 already shows what each costs). Block entities kept on the GPU (chests, banners) cast
+no shadow into a pack's shadow map yet.
 
 ## Changelog
 
+- 2026-12-14: API 0.2 (addition, experimental): `Frame` gets the player's state for screen effects (#21389):
+  `health`, `food`, `air`, `armor` (0..1, -1 in creative and spectator), `max_health` (-1 in creative and
+  spectator), `mood` (cave mood, 0..1), and the `u32` flags `is_hurt`, `is_burning`, `is_sneaking`,
+  `is_sprinting`, `is_swimming`, `is_gliding`, `is_spectator`, `is_invisible`, `is_riding`, `is_on_ground`,
+  `right_handed` and `first_person`. Only a pack whose files name one of them gets the group.
+- 2026-12-14: API 0.2 (addition, experimental): `frame.dynamic_lights` holds the 16 nearest light-giving items
+  held or dropped and burning entities while Horizon's dynamic lights are on: xyz camera-relative position, w the
+  light's level 1..15, nearest first. `frame.dynamic_light_count` is how many entries are set (0..16, and 0
+  while dynamic lights are off). A pack that names either field gets both.
+- 2026-12-14: API 0.2 (addition, experimental): `frame.boss_battle` (`u32`) reports which boss bar shows:
+  0 none, 1 the ender dragon, 2 the Wither, 3 a raid, 4 another, mapped from Horizon's boss bar classification
+  (`BossOverlay::boss_battle`). Only a pack whose files name `boss_battle` has the field (#21391).
 - 2026-12-12: API 0.2 (addition, experimental): `frame.lightning.xyz` is the nearest active lightning bolt's foot
   relative to the camera, in world axes. `frame.lightning.w` is 1 while a bolt is present. All components are
   zero when there are no bolts. Packs that name the field can use it to light surfaces facing the bolt.
@@ -327,6 +339,10 @@ no shadow into a pack's shadow map yet, and the first-person hand has no stage.
   `frame.end_flash_direction` is a unit world-space vector toward the flash, for lighting surfaces that face it.
   Both are zero while no flash is visible. A pack that names either field gets both. Horizon's existing sky and
   lightmap effects still apply.
+- 2026-12-11: API 0.2 (change, experimental): with the Shadow Cache option on, a pack with `[shadow]` and neither
+  `[vertex]` nor `[displacement]` keeps its terrain's shadow map between frames while the light, the scene and the
+  camera hold still, and draws only entities again. Its `frame.light_direction` and `shadow_view_proj` then move in
+  steps of 0.25° of the sky's angle. With the option off (the default), or for other packs, nothing changes (#21374).
 - 2026-12-10: API 0.2 (addition, experimental): `[sky] scale`, 1, 0.5 or 0.25 (1 when absent): the pack's sky stage
   is drawn at that share of the world's size and stretched over the world, at the frame's own format, so a float
   frame keeps its values; Minecraft's sun, moon and stars stay sharp over it (#21385). A pack without the key is
@@ -341,6 +357,15 @@ no shadow into a pack's shadow map yet, and the first-person hand has no stage.
   entry that matches wins, a tag's blocks where the tag stands. A pack that names a tag is built again when the
   world's tags change, one still building too. A tag that isn't a name (`#`, `##logs`, `#:logs`) refuses the pack
   (#21380).
+- 2026-12-09: API 0.2 (change, experimental): a pack's `[entity]` stage now lights the first-person hand and what it
+  holds (`kind` 3), each held item with its `[[entity_materials]] items` id and the arm with 0. The hand is still
+  drawn over the finished frame, after the post stages, with the stage's colour-only pipeline; `scene_depth` and the
+  post stages don't see it. Under `[frame] blend = "linear"`, HDR output or frame generation Horizon lights it itself.
+  A pack without `[entity]` is drawn as before.
+- 2026-12-09: API 0.2 (change, experimental): a pack's `[entity]` stage now lights particles (`kind` 4), opaque and
+  translucent. Translucent ones set `input.translucent`, and under `[entity] surface = true` they write the colour
+  alone. Particles stay out of the ray scene's entity layer. Additive glows (a resource pack's glowing particles, the
+  dragon's death rays) stay Horizon's. A pack without `[entity]` is drawn as before.
 - 2026-12-09: API 0.2 (addition, experimental): `[[textures]] depth = N` (2 to 256) makes the entry a
   `texture_3d<f32>` of N slices, its PNG holding them stacked top to bottom, slice 0 first, so its height is N slices
   of equal height. Its width and slice height are each at most 256 and its texels at most 16 MiB of RGBA8;

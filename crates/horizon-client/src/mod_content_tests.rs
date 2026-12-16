@@ -681,6 +681,172 @@ fn block_compiles_ordinary_bindings_without_changing_components() {
 }
 
 #[test]
+fn plain_block_properties_replace_template_facts_and_face_rule() {
+    let scratch = std::env::temp_dir().join(format!(
+        "horizon-mod-block-props-facts-faces-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&scratch);
+    let base = scratch.join("base");
+    fs::create_dir_all(&base).unwrap();
+    fs::write(
+        base.join("facts.json"),
+        r#"{"states":[
+            ["minecraft:stone",false,false,"",{"id":"minecraft:stone","properties":{"axis":"x"}}],
+            ["minecraft:stone",false,false,"",{"id":"minecraft:stone","properties":{"axis":"y"}}],
+            ["minecraft:glass",false,false,"",{"id":"minecraft:glass"}]
+        ],"defaults":{"minecraft:stone":0,"minecraft:glass":2}}"#,
+    )
+    .unwrap();
+    fs::write(
+        base.join("gameplay-facts.json"),
+        r#"{"states":[
+            {"item":"minecraft:stone","ignited_by_lava":false,"replaceable":false},
+            {"item":"minecraft:stone","ignited_by_lava":false,"replaceable":false},
+            {"item":"minecraft:glass","ignited_by_lava":true,"replaceable":true}
+        ]}"#,
+    )
+    .unwrap();
+    fs::write(
+        base.join("items.json"),
+        r#"{"minecraft:stone":{},"minecraft:glass":{}}"#,
+    )
+    .unwrap();
+    fs::write(
+        base.join("registries.json"),
+        r#"{"minecraft:item":{"entries":{"minecraft:stone":{"protocol_id":0},"minecraft:glass":{"protocol_id":1}}},
+            "minecraft:block":{"entries":{"minecraft:stone":{"protocol_id":0},"minecraft:glass":{"protocol_id":1}}}}"#,
+    )
+    .unwrap();
+    let mods = vec![folder_mod(
+        &scratch.join("mod0"),
+        &[
+            ("horizon-mod.toml", &manifest("testmod", "")),
+            (
+                "data/testmod/horizon/block/enabled.json",
+                r#"{"template":"minecraft:stone","properties":{
+                    "instrument":"ZOMBIE","ignited_by_lava":true,"replaceable":true,"skip_same_block_faces":true
+                }}"#,
+            ),
+            (
+                "data/testmod/horizon/block/cleared.json",
+                r#"{"template":"minecraft:glass","properties":{
+                    "instrument":"BELL","ignited_by_lava":false,"replaceable":false,"skip_same_block_faces":false
+                }}"#,
+            ),
+            (
+                "data/testmod/horizon/block/inherited.json",
+                r#"{"template":"minecraft:stone"}"#,
+            ),
+        ],
+    )];
+    let plan = Plan::new(&base, &mods).unwrap();
+
+    // Gameplay facts: both true and false override opposite template flags; unset inherits.
+    let mut gameplay: J = serde_json::from_str(
+        r#"{"states":[
+            {"id":0,"item":"minecraft:stone","ignited_by_lava":false,"replaceable":false},
+            {"id":1,"item":"minecraft:stone","ignited_by_lava":false,"replaceable":false},
+            {"id":2,"item":"minecraft:glass","ignited_by_lava":true,"replaceable":true}
+        ]}"#,
+    )
+    .unwrap();
+    plan.json("gameplay-facts.json", &mut gameplay).unwrap();
+    let gameplay = serde_json::to_value(gameplay).unwrap();
+    let states = gameplay["states"].as_array().unwrap();
+    // States 3, 4: cleared (1 state) or enabled (2 states) in BTreeMap/file order: cleared, enabled, inherited.
+    let by_item = |name: &str| {
+        states
+            .iter()
+            .filter(|row| row["item"] == name)
+            .collect::<Vec<_>>()
+    };
+    let enabled_rows = by_item("testmod:enabled");
+    assert_eq!(enabled_rows.len(), 2);
+    for row in &enabled_rows {
+        assert_eq!(row["ignited_by_lava"], true);
+        assert_eq!(row["replaceable"], true);
+    }
+    let cleared_rows = by_item("testmod:cleared");
+    assert_eq!(cleared_rows.len(), 1);
+    assert_eq!(cleared_rows[0]["ignited_by_lava"], false);
+    assert_eq!(cleared_rows[0]["replaceable"], false);
+    let inherited_rows = by_item("testmod:inherited");
+    assert_eq!(inherited_rows.len(), 2);
+    for row in &inherited_rows {
+        assert_eq!(row["ignited_by_lava"], false);
+        assert_eq!(row["replaceable"], false);
+    }
+
+    // Compact behaviour instrument column: head instrument on every copied state.
+    let mut behaviours: J = serde_json::from_str(
+        r#"{"states":[
+            [0,0,0,0,false,0,0,0,"BASEDRUM"],
+            [0,0,0,0,false,0,0,0,"BASEDRUM"],
+            [0,0,0,0,false,0,0,0,"HAT"]
+        ],"blocks":[],"items":{}}"#,
+    )
+    .unwrap();
+    plan.json("block-behaviours.json", &mut behaviours).unwrap();
+    let behaviours = serde_json::to_value(behaviours).unwrap();
+    let b_states = behaviours["states"].as_array().unwrap();
+    for row in &enabled_rows {
+        let id = row["id"].as_u64().unwrap() as usize;
+        assert_eq!(b_states[id][8], "ZOMBIE");
+    }
+    let cleared_id = cleared_rows[0]["id"].as_u64().unwrap() as usize;
+    assert_eq!(b_states[cleared_id][8], "BELL");
+    for row in &inherited_rows {
+        let id = row["id"].as_u64().unwrap() as usize;
+        assert_eq!(b_states[id][8], "BASEDRUM");
+    }
+
+    // Render definitions: true -> "same_block", false -> "never", unset -> template rule.
+    let mut render_defs: J = serde_json::from_str(
+        r#"{
+            "minecraft:stone":{"rule":"never","can_occlude":true,"bars_tag":false,"states":[0,1]},
+            "minecraft:glass":{"rule":"same_block","can_occlude":false,"bars_tag":false,"states":[2]}
+        }"#,
+    )
+    .unwrap();
+    plan.json("render-definitions.json", &mut render_defs)
+        .unwrap();
+    let render_defs = serde_json::to_value(render_defs).unwrap();
+    assert_eq!(render_defs["testmod:enabled"]["rule"], "same_block");
+    assert_eq!(render_defs["testmod:cleared"]["rule"], "never");
+    assert_eq!(render_defs["testmod:inherited"]["rule"], "never");
+
+    // Feature-facing block-properties NBT: flag 4 (bit 2, replaceable) set and cleared cleanly.
+    let mut nbt = Tag::Compound(Compound::from([(
+        JavaString::from("blocks"),
+        Tag::Compound(Compound::from([
+            (JavaString::from("minecraft:stone"), Tag::Byte(16)), // can_occlude=1, replaceable=0
+            (JavaString::from("minecraft:glass"), Tag::Byte(4)),  // can_occlude=0, replaceable=1
+        ])),
+    )]));
+    plan.nbt(&mut nbt);
+    let Tag::Compound(root) = &nbt else {
+        panic!("expected root compound");
+    };
+    let Some(Tag::Compound(blocks)) = root.get(&JavaString::from("blocks")) else {
+        panic!("expected blocks compound");
+    };
+    assert_eq!(
+        blocks.get(&JavaString::from("testmod:enabled")),
+        Some(&Tag::Byte(16 | 4))
+    );
+    assert_eq!(
+        blocks.get(&JavaString::from("testmod:cleared")),
+        Some(&Tag::Byte(0))
+    );
+    assert_eq!(
+        blocks.get(&JavaString::from("testmod:inherited")),
+        Some(&Tag::Byte(16))
+    );
+    fs::remove_dir_all(&scratch).unwrap();
+}
+
+#[test]
 fn renames_ids_keys_and_states() {
     let mut r = Rename::new("minecraft:iron_block", "ruby:ruby_block");
     r.states = 10..12;
@@ -796,6 +962,7 @@ fn creative_tabs_keep_vanilla_items_missing_from_search() {
         sounds: BTreeMap::new(),
         tabs: vec![&tab],
         names: BTreeMap::new(),
+        stew_effects: BTreeMap::new(),
     };
     let mut doc: J = serde_json::from_str(
         r#"{"tabs":[{"type":"SEARCH","items":["{count:1,id:\"minecraft:stone\"}"]}]}"#,
@@ -1897,6 +2064,7 @@ use horizon_world::registry::BlockStateId;
 #[test]
 #[ignore = "daily"]
 fn shared_behaviour_document_matches_independent_loaders() {
+    use horizon_world::level::Behaviours;
     let Some(root) = prepared() else { return };
     let assets = Assets::load(&root).expect("assets");
     let doc: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(
@@ -1904,16 +2072,11 @@ fn shared_behaviour_document_matches_independent_loaders() {
     ))
     .unwrap();
     let original = BlockFacts::load(&root, assets.registry).unwrap();
-    let (shared, b) = BlockFacts::load_with_behaviours(&root, assets.registry, &doc).unwrap();
+    let (shared, paired) = BlockFacts::load_with_behaviours(&root, assets.registry, &doc).unwrap();
     let (deferred_facts, projection) =
         BlockFacts::load_with_projection(&root, assets.registry, &doc, true).unwrap();
-    let deferred = horizon_world::level::Behaviours::load_with_gameplay(
-        assets.registry,
-        &root,
-        &doc,
-        &projection,
-    )
-    .unwrap();
+    let deferred =
+        Behaviours::load_with_gameplay(assets.registry, &root, &doc, &projection).unwrap();
     assert_eq!(deferred_facts.states.len(), shared.states.len());
     assert_eq!(original.states.len(), shared.states.len());
     for (a, b) in original.states.iter().zip(&shared.states) {
@@ -1926,33 +2089,43 @@ fn shared_behaviour_document_matches_independent_loaders() {
         assert_eq!(a.sounds.volume, b.sounds.volume);
         assert_eq!(a.sounds.pitch, b.sounds.pitch);
     }
-    let a = horizon_world::level::Behaviours::load(assets.registry, &root).unwrap();
+    let loaded = Behaviours::load(assets.registry, &root).unwrap();
+    // The three loaders share a decoder. Check all of them against unprojected JSON.
+    let from_json = {
+        let gameplay: serde_json::Value =
+            horizon_world::json_file::read(&root.join("gameplay-facts.json")).unwrap();
+        Behaviours::load_with_gameplay(
+            assets.registry,
+            &root,
+            &doc,
+            gameplay["states"].as_array().unwrap(),
+        )
+        .unwrap()
+    };
     for id in 0..assets.registry.len() {
-        let state = horizon_world::registry::BlockStateId(id as u32);
-        let (a_state, b_state) = (a.facts(state), b.facts(state));
-        let deferred_state = deferred.facts(state);
-        assert_eq!(b_state.flags, deferred_state.flags);
-        assert_eq!(b_state.emission, deferred_state.emission);
-        assert_eq!(b_state.dampening, deferred_state.dampening);
-        assert_eq!(b_state.hardness, deferred_state.hardness);
-        assert_eq!(b_state.push, deferred_state.push);
-        assert_eq!(a_state.flags, b_state.flags);
-        assert_eq!(a_state.sturdy, b_state.sturdy);
-        assert_eq!(a_state.weak, b_state.weak);
-        assert_eq!(a_state.strong, b_state.strong);
-        assert_eq!(a_state.fluid, b_state.fluid);
-        assert_eq!(a_state.emission, b_state.emission);
-        assert_eq!(a_state.dampening, b_state.dampening);
-        assert_eq!(a_state.hardness, b_state.hardness);
-        assert_eq!(a_state.push, b_state.push);
-        assert_eq!(a_state.instrument, b_state.instrument);
-        assert_eq!(a_state.shape, b_state.shape);
-        let (a_sound, b_sound) = (&a.data(state).sounds, &b.data(state).sounds);
-        assert_eq!(a_sound.volume, b_sound.volume);
-        assert_eq!(a_sound.pitch, b_sound.pitch);
-        assert_eq!(a_sound.place, b_sound.place);
-        assert_eq!(a_sound.break_, b_sound.break_);
-        assert_eq!(a_sound.fall, b_sound.fall);
+        let state = BlockStateId(id as u32);
+        let expected = from_json.facts(state);
+        let sound = &from_json.data(state).sounds;
+        for tables in [&loaded, &paired, &deferred] {
+            let actual = tables.facts(state);
+            assert_eq!(actual.flags, expected.flags);
+            assert_eq!(actual.sturdy, expected.sturdy);
+            assert_eq!(actual.weak, expected.weak);
+            assert_eq!(actual.strong, expected.strong);
+            assert_eq!(actual.fluid, expected.fluid);
+            assert_eq!(actual.emission, expected.emission);
+            assert_eq!(actual.dampening, expected.dampening);
+            assert_eq!(actual.hardness, expected.hardness);
+            assert_eq!(actual.push, expected.push);
+            assert_eq!(actual.instrument, expected.instrument);
+            assert_eq!(actual.shape, expected.shape);
+            let sounds = &tables.data(state).sounds;
+            assert_eq!(sounds.volume, sound.volume);
+            assert_eq!(sounds.pitch, sound.pitch);
+            assert_eq!(sounds.place, sound.place);
+            assert_eq!(sounds.break_, sound.break_);
+            assert_eq!(sounds.fall, sound.fall);
+        }
     }
 }
 
@@ -4755,6 +4928,388 @@ fn declared_growing_plant_family_reaches_world_behaviours() {
         );
         assert!(data.growing_plant_kelp);
     }
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
+fn suspicious_stew_effects_flow_through_holders_creative_and_block_behaviours() {
+    let scratch = std::env::temp_dir().join(format!("horizon-stew-effects-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    let base = scratch.join("base");
+    let out = scratch.join("out");
+    fs::create_dir_all(base.join("assets/minecraft/blockstates")).unwrap();
+    fs::write(base.join("assets/minecraft/blockstates/poppy.json"), "{}").unwrap();
+    fs::write(base.join("assets/minecraft/blockstates/wheat.json"), "{}").unwrap();
+    fs::write(
+        base.join("facts.json"),
+        serde_json::json!({
+            "states": [
+                ["minecraft:dandelion"],
+                ["minecraft:poppy"],
+                ["minecraft:wheat"],
+            ],
+            "defaults": {
+                "minecraft:dandelion": 0,
+                "minecraft:poppy": 1,
+                "minecraft:wheat": 2,
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        base.join("gameplay-facts.json"),
+        serde_json::json!({
+            "states": [
+                {"item": "minecraft:dandelion"},
+                {"item": "minecraft:poppy"},
+                {"item": "minecraft:wheat_seeds"},
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        base.join("block-behaviours.json"),
+        serde_json::json!({
+            "states": [{}, {}, {}],
+            "blocks": [
+                {"name": "minecraft:dandelion", "class": ["FlowerBlock", "Block"], "item": "minecraft:dandelion"},
+                {"name": "minecraft:poppy", "class": ["FlowerBlock", "Block"], "item": "minecraft:poppy"},
+                {"name": "minecraft:wheat", "class": ["CropBlock", "Block"], "item": "minecraft:wheat_seeds"},
+            ],
+            "items": {
+                "minecraft:dandelion": {"class": ["BlockItem", "Item"], "fields": {"block": "minecraft:dandelion"}},
+                "minecraft:poppy": {"class": ["BlockItem", "Item"], "fields": {"block": "minecraft:poppy"}},
+                "minecraft:wheat_seeds": {"class": ["BlockItem", "Item"], "fields": {"block": "minecraft:wheat"}},
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        base.join("items.json"),
+        serde_json::json!({
+            "minecraft:dandelion": {"minecraft:max_stack_size": 64},
+            "minecraft:poppy": {"minecraft:max_stack_size": 64},
+            "minecraft:wheat_seeds": {"minecraft:max_stack_size": 64},
+            "minecraft:rabbit_stew": {"minecraft:max_stack_size": 1},
+            "minecraft:suspicious_stew": {"minecraft:max_stack_size": 1},
+            "minecraft:milk_bucket": {"minecraft:max_stack_size": 1},
+            "minecraft:bowl": {"minecraft:max_stack_size": 64},
+            "minecraft:brown_mushroom": {"minecraft:max_stack_size": 64},
+            "minecraft:red_mushroom": {"minecraft:max_stack_size": 64},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        base.join("registries.json"),
+        serde_json::json!({
+            "minecraft:item": {
+                "entries": {
+                    "minecraft:dandelion": {"protocol_id": 0},
+                    "minecraft:poppy": {"protocol_id": 1},
+                    "minecraft:wheat_seeds": {"protocol_id": 2},
+                }
+            },
+            "minecraft:block": {
+                "entries": {
+                    "minecraft:dandelion": {"protocol_id": 0},
+                    "minecraft:poppy": {"protocol_id": 1},
+                    "minecraft:wheat": {"protocol_id": 2},
+                }
+            },
+            "minecraft:mob_effect": {
+                "entries": {
+                    "minecraft:glowing": {"protocol_id": 0},
+                    "minecraft:speed": {"protocol_id": 1},
+                    "minecraft:luck": {"protocol_id": 2},
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        base.join("command-registries.json"),
+        serde_json::json!({
+            "blocks": {},
+            "items": ["minecraft:dandelion", "minecraft:poppy", "minecraft:wheat_seeds"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        base.join("creative-inventory.json"),
+        serde_json::json!({
+            "tabs": [
+                {
+                    "id": "minecraft:food_and_drinks",
+                    "type": "CATEGORY",
+                    "row": "TOP",
+                    "column": 0,
+                    "title": "Food & Drinks",
+                    "icon": "{count:1,id:\"minecraft:apple\"}",
+                    "items": [
+                        "{count:1,id:\"minecraft:rabbit_stew\"}",
+                        "{components:{\"minecraft:suspicious_stew_effects\":[{duration:7,id:\"minecraft:saturation\"}]},count:1,id:\"minecraft:suspicious_stew\"}",
+                        "{components:{\"minecraft:suspicious_stew_effects\":[{duration:100,id:\"minecraft:night_vision\"}]},count:1,id:\"minecraft:suspicious_stew\"}",
+                        "{count:1,id:\"minecraft:milk_bucket\"}",
+                    ]
+                },
+                {
+                    "id": "minecraft:search",
+                    "type": "SEARCH",
+                    "row": "TOP",
+                    "column": 5,
+                    "title": "Search Items",
+                    "icon": "{count:1,id:\"minecraft:compass\"}",
+                    "items": [
+                        "{count:1,id:\"minecraft:rabbit_stew\"}",
+                        "{components:{\"minecraft:suspicious_stew_effects\":[{duration:7,id:\"minecraft:saturation\"}]},count:1,id:\"minecraft:suspicious_stew\"}",
+                        "{components:{\"minecraft:suspicious_stew_effects\":[{duration:100,id:\"minecraft:night_vision\"}]},count:1,id:\"minecraft:suspicious_stew\"}",
+                        "{count:1,id:\"minecraft:milk_bucket\"}",
+                    ],
+                    "lines": [["Rabbit Stew"], ["Suspicious Stew"], ["Suspicious Stew"], ["Milk Bucket"]],
+                    "tags": [[], [], [], []],
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let m = folder_mod(
+        &scratch.join("flora"),
+        &[
+            ("horizon-mod.toml", &manifest("flora", "")),
+            (
+                "data/flora/horizon/mob_effect/bloom.json",
+                r#"{"category":"beneficial","color":65280}"#,
+            ),
+            (
+                "data/flora/horizon/block/a_glow_flower.json",
+                r#"{"template":"minecraft:poppy","suspicious_stew_effects":[{"id":"glowing"},{"id":"flora:bloom","duration":90}]}"#,
+            ),
+            (
+                "data/flora/horizon/block/b_glow_dup.json",
+                r#"{"template":"minecraft:poppy","suspicious_stew_effects":[{"id":"minecraft:glowing","duration":160},{"id":"flora:bloom","duration":90}]}"#,
+            ),
+            (
+                "data/flora/horizon/block/c_glow_rev.json",
+                r#"{"template":"minecraft:poppy","suspicious_stew_effects":[{"id":"flora:bloom","duration":90},{"id":"minecraft:glowing","duration":160}]}"#,
+            ),
+            (
+                "data/flora/horizon/block/d_glow_crop.json",
+                r#"{"template":"minecraft:wheat","suspicious_stew_effects":[{"id":"minecraft:speed","duration":40}]}"#,
+            ),
+            (
+                "data/flora/horizon/block/e_itemless.json",
+                r#"{"template":"minecraft:poppy","item":false,"suspicious_stew_effects":[{"id":"minecraft:luck","duration":50}]}"#,
+            ),
+            (
+                "data/flora/recipe/glow_stew.json",
+                r#"{"type":"minecraft:crafting_shapeless","category":"misc","ingredients":["minecraft:bowl","minecraft:brown_mushroom","minecraft:red_mushroom","flora:a_glow_flower"],"result":{"id":"minecraft:suspicious_stew","count":1,"components":{"minecraft:suspicious_stew_effects":[{"id":"minecraft:glowing","duration":160},{"id":"flora:bloom","duration":90}]}}}"#,
+            ),
+        ],
+    );
+    build_fixture(&base, Path::new(""), std::slice::from_ref(&m), &out).unwrap();
+
+    // Generated BlockItem from a shared-item template points at its own mod block.
+    let behaviours: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("block-behaviours.json")).unwrap()).unwrap();
+    assert_eq!(
+        behaviours["items"]["flora:d_glow_crop"]["fields"]["block"],
+        "flora:d_glow_crop"
+    );
+
+    // Single holder lookup resolves vanilla flowers and mod blocks alike.
+    let holders = horizon_items::flowers::SuspiciousStewHolders::load(&out).unwrap();
+    assert_eq!(
+        holders.get("minecraft:dandelion"),
+        Some([(std::sync::Arc::from("minecraft:saturation"), 7)].as_slice())
+    );
+    assert_eq!(
+        holders.get("flora:a_glow_flower"),
+        Some(
+            [
+                (std::sync::Arc::from("minecraft:glowing"), 160),
+                (std::sync::Arc::from("flora:bloom"), 90),
+            ]
+            .as_slice()
+        )
+    );
+    assert_eq!(
+        holders.get("flora:d_glow_crop"),
+        Some([(std::sync::Arc::from("minecraft:speed"), 40)].as_slice())
+    );
+    assert_eq!(holders.get("flora:e_itemless"), None);
+
+    // Creative tab regenerates stews at the Food & Drinks position and in Search.
+    let mut creative = crate::creative::Creative::load(&out).unwrap();
+    let stew_lists = |items: &[horizon_items::items::ItemStack]| -> Vec<Vec<(String, i32)>> {
+        items
+            .iter()
+            .filter(|s| &*s.item == "minecraft:suspicious_stew")
+            .map(|s| {
+                assert_eq!(s.count, 1);
+                s.extra
+                    .as_ref()
+                    .unwrap()
+                    .stew_effects
+                    .iter()
+                    .map(|(id, d)| (id.to_string(), *d))
+                    .collect()
+            })
+            .collect()
+    };
+    let expected = vec![
+        vec![("minecraft:saturation".into(), 7)],
+        vec![("minecraft:night_vision".into(), 100)],
+        vec![
+            ("minecraft:glowing".into(), 160),
+            ("flora:bloom".into(), 90),
+        ],
+        vec![
+            ("flora:bloom".into(), 90),
+            ("minecraft:glowing".into(), 160),
+        ],
+        vec![("minecraft:speed".into(), 40)],
+    ];
+    let food = creative
+        .tabs
+        .iter()
+        .find(|t| t.id == "minecraft:food_and_drinks")
+        .unwrap();
+    assert_eq!(&*food.items[0].item, "minecraft:rabbit_stew");
+    assert_eq!(
+        &*food.items[food.items.len() - 1].item,
+        "minecraft:milk_bucket"
+    );
+    assert_eq!(stew_lists(&food.items), expected);
+    assert_eq!(stew_lists(creative.search_items()), expected);
+    let speed = creative.search_results("Speed", &crate::creative::Names::default());
+    assert_eq!(speed.len(), 1);
+    assert_eq!(
+        stew_lists(&creative.search_items()[speed[0]..=speed[0]]),
+        [vec![("minecraft:speed".into(), 40)]]
+    );
+
+    // Rebuilding via tab editor preserves the regenerated stews.
+    creative.build(false, Vec::new(), &crate::creative::Names::default());
+    let food = creative
+        .tabs
+        .iter()
+        .find(|t| t.id == "minecraft:food_and_drinks")
+        .unwrap();
+    assert_eq!(stew_lists(&food.items), expected);
+    assert_eq!(stew_lists(creative.search_items()), expected);
+
+    // Packaged shapeless suspicious stew recipe assembles cleanly with the mod flower,
+    // and Items exposes the same resolved holder lookup used by mooshroom feeding and
+    // client interaction prediction.
+    let recipe_bytes = m.content.file("data/flora/recipe/glow_stew.json").unwrap();
+    let files = vec![("recipe/flora:glow_stew".to_owned(), vec![recipe_bytes])];
+    let overlay = PackOverlay::new(&files);
+    let defaults = horizon_world::item_defaults::read(&out).unwrap();
+    let items = Items::catalog(&out, &overlay, &defaults).unwrap();
+    assert_eq!(
+        items.stew_effects("flora:a_glow_flower"),
+        Some(
+            [
+                (std::sync::Arc::from("minecraft:glowing"), 160),
+                (std::sync::Arc::from("flora:bloom"), 90),
+            ]
+            .as_slice()
+        )
+    );
+    assert_eq!(
+        items.stew_effects("minecraft:dandelion"),
+        Some([(std::sync::Arc::from("minecraft:saturation"), 7)].as_slice())
+    );
+    fs::create_dir_all(out.join("data/minecraft/recipe")).unwrap();
+    let recipes = crate::crafting::Recipes::load(
+        &out,
+        &items,
+        &overlay,
+        &crate::test_resources::server_load(),
+    )
+    .unwrap();
+    let grid = [
+        Some(horizon_items::items::ItemStack::new("minecraft:bowl", 1)),
+        Some(horizon_items::items::ItemStack::new(
+            "minecraft:brown_mushroom",
+            1,
+        )),
+        Some(horizon_items::items::ItemStack::new(
+            "minecraft:red_mushroom",
+            1,
+        )),
+        Some(horizon_items::items::ItemStack::new(
+            "flora:a_glow_flower",
+            1,
+        )),
+    ];
+    let (_, crafted) = recipes
+        .find(crate::test_resources::server_loop_context(), &grid, 2)
+        .expect("packaged suspicious stew recipe should match");
+    assert_eq!(&*crafted.item, "minecraft:suspicious_stew");
+    assert_eq!(crafted.count, 1);
+    assert_eq!(
+        crafted
+            .extra
+            .as_ref()
+            .unwrap()
+            .stew_effects
+            .iter()
+            .map(|(id, d)| (&**id, *d))
+            .collect::<Vec<_>>(),
+        vec![("minecraft:glowing", 160), ("flora:bloom", 90)]
+    );
+
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
+fn suspicious_stew_effects_refuses_unknown_mob_effect() {
+    let scratch = std::env::temp_dir().join(format!(
+        "horizon-stew-unknown-effect-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&scratch);
+    let base = scratch.join("base");
+    fs::create_dir_all(&base).unwrap();
+    fs::write(
+        base.join("facts.json"),
+        r#"{"states": [["minecraft:poppy"]], "defaults": {"minecraft:poppy": 0}}"#,
+    )
+    .unwrap();
+    fs::write(
+        base.join("gameplay-facts.json"),
+        r#"{"states": [{"item": "minecraft:poppy"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        base.join("registries.json"),
+        r#"{"minecraft:mob_effect": {"entries": {"minecraft:glowing": {"protocol_id": 0}}}}"#,
+    )
+    .unwrap();
+    let m = folder_mod(
+        &scratch.join("flora"),
+        &[
+            ("horizon-mod.toml", &manifest("flora", "")),
+            (
+                "data/flora/horizon/block/bad_flower.json",
+                r#"{"template":"minecraft:poppy","suspicious_stew_effects":[{"id":"minecraft:not_a_real_effect"}]}"#,
+            ),
+        ],
+    );
+    let err = Plan::new(&base, &[m]).err().unwrap().to_string();
+    assert!(
+        err.contains("flora:bad_flower") && err.contains("minecraft:not_a_real_effect"),
+        "expected block and effect in error, got: {err}"
+    );
     fs::remove_dir_all(scratch).unwrap();
 }
 

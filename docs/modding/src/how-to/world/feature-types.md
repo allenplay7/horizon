@@ -101,10 +101,13 @@ it as it does a vanilla feature that fails.
 | `random` | The placed feature's `mod_api::feature::RandomSource`, seeded as the game seeds its own features |
 | `seed`, `min_y`, `max_y` | The world seed and the level's lowest and highest block Y, `None` where the world can't say |
 | `block`, `block_in_tag`, `height` | Read a block, test it against a block tag, or read a heightmap |
+| `sea_level` | Read the placing world's sea level in blocks |
+| `noise_biome_is` | Compare a stored noise biome with a namespaced biome id before biome zoom |
 | `ensure_can_write` | Whether decoration may write at a position |
 | `set_block` | Write a `BlockState` with the `BlockUpdateFlags` you pass; a position decoration may not write is skipped and answers `false` |
 | `state`, `state_with`, `is_air`, `metadata` | Build a `BlockState` from a `BlockKey` (with properties), test it, borrow the block metadata |
-| `dimension`, `biome`, `block_entity` | Reserved: not backed yet, see below |
+| `dimension` | The id of the dimension being decorated (or placed into, by a command) — `minecraft:overworld`, say — `None` where the world can't say |
+| `biome`, `block_entity` | Reserved: not backed yet, see below |
 
 Writes reach the chunks being decorated: the centre chunk and the ring around it, as Java's
 `WorldGenRegion`. `set_block` hands your flags to the world unchanged, as Java's `setBlock` does:
@@ -133,9 +136,16 @@ which is the game's general generic random and can't be used behind `dyn`. Impor
 by its full path (`use mod_api::feature::RandomSource;`) when you name it, for instance in a helper
 that takes `&mut dyn RandomSource`.
 
+For a feature that tapers at a biome edge, use
+`context.noise_biome_is([x >> 2, y >> 2, z >> 2], "minecraft:badlands")`.
+These are absolute quart coordinates. Each cell covers 4 × 4 × 4 blocks, so the block
+at x = -1 belongs to quart -1. This reads the generation palette directly. A different
+biome returns `Some(false)`. Worlds without a noise palette, including live
+`/place feature`, return `None` and the feature may continue. Stay inside the generation
+region, since an out-of-region read ends the placement.
+
 A few methods are named now but not backed yet. They log a warning the first time a mod asks, then
-answer as if nothing were there: `dimension` and `biome` answer `None`, and `block_entity` answers
-`false`.
+answer as if nothing were there: `biome` answers `None`, and `block_entity` answers `false`.
 
 Feature types are native only: a WebAssembly mod's `register_feature_type` stops loading with a
 message naming the type, but its data pack can name a type a native mod registered. Entities and

@@ -1948,8 +1948,9 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
             }
         }
         // PiglinAi.initMemories: HUNTED_RECENTLY for 30 to 120 seconds.
-        let hunt = self.uniform(600, 2400);
-        set_memory(m, "hunted_recently", 1, i64::from(hunt));
+        let hunt = i64::from(self.uniform(600, 2400));
+        m.extra.piglin.hunt_wait = Some(hunt);
+        set_memory(m, "hunted_recently", 1, hunt);
         self.populate(m);
         self.enchant(m);
         self.mob(m, g)
@@ -2058,7 +2059,10 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
     fn villager_type(&mut self, m: &mut Mob) {
         if !super::villager::ext(m).is_some_and(|e| e.data_finalized) {
             let at = block(m);
-            m.extra.variant = self.level.mob_maps().villager_type(&self.level.biome(at));
+            self.level
+                .mob_maps()
+                .villager_type(&self.level.biome(at))
+                .apply(m);
             super::villager::ext_mut(m).data_finalized = true;
         }
     }

@@ -1229,6 +1229,7 @@ impl Game<'_> {
                     }
                 } else if let Some(hit) = block_hit.filter(|_| !canceled && hit.is_none()) {
                     let projectile = ProjectileHitter {
+                        id: h.id,
                         owner: Some(horizon_client::mobs::Who::Player),
                         guest: self.lan_acting,
                         arrow: false,
@@ -2782,6 +2783,7 @@ mod tests {
             needs_sync: false,
             stuck: Vec3::ZERO,
             was_touching_water: false,
+            size_answer: None,
         };
 
         pull_item(&mut item, Vec3::new(0.5, 0.1, -0.2));

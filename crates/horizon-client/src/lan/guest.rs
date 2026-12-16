@@ -70,6 +70,9 @@ pub struct SavedBody {
     pub food_tick_timer: i32,
     /// `TicksFrozen`: the time spent in powder snow.
     pub ticks_frozen: i32,
+    /// `Entity.tickCount`: lived ticks of the player body (carried in memory
+    /// across swaps; defaults to 0 when loaded from a player file).
+    pub tick_count: i32,
     /// `Invulnerable` and its `invulnerableTime` window (arismoko/horizon#916), the same
     /// tags the host's own save keeps.
     pub invulnerable: bool,
@@ -95,6 +98,7 @@ impl SavedBody {
             food_exhaustion: motion.health.food.exhaustion,
             food_tick_timer: motion.health.food.timer,
             ticks_frozen: motion.ticks_frozen,
+            tick_count: motion.health.tick_count,
             invulnerable: motion.health.permanently_invulnerable,
             invulnerable_time: motion.health.invulnerable_time,
             impulse: motion.impulse,
@@ -111,6 +115,7 @@ impl SavedBody {
         motion.health.food.exhaustion = self.food_exhaustion;
         motion.health.food.timer = self.food_tick_timer;
         motion.ticks_frozen = self.ticks_frozen;
+        motion.health.tick_count = self.tick_count;
         motion.health.permanently_invulnerable = self.invulnerable;
         motion.health.invulnerable_time = self.invulnerable_time;
         motion.impulse = self.impulse;
@@ -126,6 +131,30 @@ pub struct SentEffect {
     pub flags: i8,
     pub duration: i32,
     pub tick_count: i32,
+}
+
+/// The scope of a sent boss bar: global (`/bossbar`) or tied to a level
+/// (Ender Dragon, Wither, Raid) by dimension id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SentBossBarScope {
+    Global,
+    Level(String),
+}
+
+/// A boss bar as last sent to a viewer in `ClientboundBossEventPacket`, so a
+/// change becomes one packet and a vanished bar emits `BossAction::Remove`.
+#[derive(Clone, Debug)]
+pub struct SentBossBar {
+    pub id: u128,
+    pub name: horizon_core::nbt::Tag,
+    pub progress: f32,
+    /// `BossBarColor` and `BossBarOverlay` ordinals.
+    pub color: i32,
+    pub overlay: i32,
+    pub darken: bool,
+    pub music: bool,
+    pub fog: bool,
+    pub scope: SentBossBarScope,
 }
 
 /// ServerGamePacketListenerImpl.CLIENT_LOADED_TIMEOUT_TIME.
@@ -283,6 +312,9 @@ pub struct Guest {
     /// The properties a native mod set (`player_set_profile_property`): overrides by name over the login
     /// ones in what is published (the player list, the profile lookups), never in `properties` itself.
     pub profile_overrides: Vec<horizon_protocol::packets::login::Property>,
+    /// The name other clients' player list gives the player (`player_set_profile_name`), in place
+    /// of `name`; nothing else reads it.
+    pub profile_name: Option<String>,
     pub entity_id: i32,
     pub sender: PlayerSender,
     pub latency: Arc<AtomicI32>,
@@ -350,6 +382,12 @@ pub struct Guest {
     /// Pending ClientboundPlayerPositionPacket id; movement is ignored until
     /// the client accepts it (ServerGamePacketListenerImpl.awaitingPositionFromClient).
     pub awaiting_teleport: Option<(i32, [f64; 3])>,
+    /// Whether a teleport was awaited when each `UseItemOn` still in the game's queue was read: the acceptance behind
+    /// it in the same batch clears `awaiting_teleport` before the game handles the use, which vanilla judges in
+    /// packet order (`handleUseItemOn`).
+    pub use_on_waits: VecDeque<bool>,
+    /// The answer for the `UseItemOn` being handled now, taken from `use_on_waits` (None for a use no packet made).
+    pub use_on_waiting: Option<bool>,
     /// The teleport awaited keeps the player's motion (`Hub::teleport_keeping_motion`).
     pub awaiting_keeps_motion: bool,
     /// Through a portal, until `LanHub::land` gives the client its position:
@@ -559,6 +597,10 @@ pub struct Guest {
     /// the duration and `effects.tick_count` at the time, so a duration that
     /// only counted down is not sent again (`ServerPlayer.onEffectUpdated`).
     pub sent_effects: Vec<SentEffect>,
+    /// What the client was last told of each boss bar (`ClientboundBossEventPacket`),
+    /// keyed by bar UUID. Lives on the guest so region handoffs, splits, merges,
+    /// landings, portals, and teleports carry exact client HUD state.
+    pub sent_boss_bars: std::collections::HashMap<u128, SentBossBar>,
     /// The living vehicle whose effects the client was told (`ServerPlayer.startRiding`,
     /// `LivingEntity.sendEffectToPassengers`), and each effect as last seen there
     /// (`Hub::sync_vehicle_effects`).
@@ -612,6 +654,8 @@ pub struct Guest {
     /// without the attribute), as read when its attributes had the revision given
     /// (`lan_waypoints::guest_waypoint_attributes`).
     pub waypoint_ranges: std::cell::Cell<Option<(u64, [Option<f64>; 2])>>,
+    /// `LivingEntity.locatorBarIcon`: travels with this player between region owners.
+    pub waypoint_icon: super::waypoints::Icon,
     pub sent_selected: usize,
     /// Packets waiting for the player's next turn, and their bytes on the wire.
     pub inbox: VecDeque<InboxItem>,
@@ -922,6 +966,7 @@ impl Guest {
             name: j.name,
             properties: j.properties,
             profile_overrides: Vec::new(),
+            profile_name: None,
             entity_id,
             sender: j.sender,
             latency: j.latency,
@@ -958,6 +1003,8 @@ impl Guest {
             spawn: None,
             respawn_elsewhere: None,
             awaiting_teleport: None,
+            use_on_waits: VecDeque::new(),
+            use_on_waiting: None,
             awaiting_keeps_motion: false,
             landing: false,
             tp_held: false,
@@ -1048,6 +1095,7 @@ impl Guest {
             effects: Default::default(),
             modified_effect_particles: None,
             sent_effects: Vec::new(),
+            sent_boss_bars: std::collections::HashMap::new(),
             vehicle_effects: None,
             menu_sent: vec![None; 46],
             menu_state: 0,
@@ -1068,6 +1116,7 @@ impl Guest {
             last_death: None,
             ack_up_to: std::cell::Cell::new(-1),
             waypoint_ranges: std::cell::Cell::new(None),
+            waypoint_icon: Default::default(),
             sent_selected: 0,
             inbox: VecDeque::new(),
             joined_tick: 0,
@@ -1276,6 +1325,16 @@ impl Guest {
     /// The body remains paired while alive, or until its twentieth death tick.
     pub fn body_present(&self) -> bool {
         self.health > 0.0 || self.death_time < 20
+    }
+    /// Whether this player's body blocks placing blocks (`EntityGetter.isUnobstructed`):
+    /// placed, loaded, participating in simulation, not a spectator, and not yet removed
+    /// (a dead player stays in the level until `LivingEntity.tickDeath` removes it at tick 20).
+    pub fn blocks_building(&self) -> bool {
+        self.participates_in_player_simulation()
+            && self.placed
+            && self.loaded
+            && self.body_present()
+            && !self.spectator()
     }
     /// `LivingEntity.tickDeath` for a dead player: true once its body is
     /// removed, 20 ticks after it died (`remove(KILLED)`, whose

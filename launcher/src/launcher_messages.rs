@@ -32,23 +32,28 @@ impl Launcher {
             changed = true;
             match msg {
                 Msg::Releases(r) => {
+                    horizon_launcher::launcher_log::outcome("Load releases", r.is_ok());
                     if let (Ok(_), Some(checked)) = (&r, self.checked) {
                         self.perf.record_since("launcher.release_list_ms", checked);
                     }
+                    let ok = r.is_ok();
                     if let Ok(list) = &r {
                         horizon_launcher::nightly::note_published(list);
-                        // Nightlies of one day are ordered by when they came out, known now.
-                        self.installed = backend::installed();
                     }
                     self.releases = r.map_or_else(Load::Failed, Load::Ready);
+                    if ok {
+                        // Nightlies of one day are ordered by when they came out, known now, and
+                        // installed builds name their Minecraft version where the list doesn't.
+                        self.refresh_installed();
+                    }
                     self.notes.clear();
                     self.stale_list = stale_list();
                 }
                 Msg::ReleasesFromNetwork(list) => {
                     horizon_launcher::nightly::note_published(&list);
-                    self.installed = backend::installed();
                     self.stable_failed = None;
                     self.releases = Load::Ready(list);
+                    self.refresh_installed();
                     self.notes.clear();
                     self.stale_list = stale_list();
                 }
@@ -67,7 +72,7 @@ impl Launcher {
                     self.follow_min_launcher(cx);
                 }
                 // The page reads is_prepared when drawn; `changed` redraws it.
-                Msg::Reused(_) => self.installed = backend::installed(),
+                Msg::Reused(_) => self.refresh_installed(),
                 Msg::Keychain(said) => self.keychain = said,
                 Msg::Owner(owns) => self.owner = Some(owns),
                 Msg::AccountHead(uuid, url, face, failed) => {
@@ -186,7 +191,7 @@ impl Launcher {
                 Msg::Installed(tag, result) => {
                     self.installing = None;
                     self.bar = (0., 0.);
-                    self.installed = backend::installed();
+                    self.refresh_installed();
                     let as_update = self.update_install.take_if(|t| *t == tag);
                     let for_instance = self.instance_install.take_if(|t| *t == tag).is_some();
                     let manual_target = self.manual_install_for.take();
@@ -249,7 +254,7 @@ impl Launcher {
                                         true
                                     }
                                     Err(e) => {
-                                        self.install_error = Some((tag.clone(), e));
+                                        self.record_install_error(tag.clone(), e);
                                         false
                                     }
                                 }
@@ -277,7 +282,7 @@ impl Launcher {
                             // once: this build isn't offered again until the list is read
                             // from the network, not from a kept copy.
                             self.stable_failed = stable.or(self.stable_failed.take());
-                            self.install_error = Some((tag, e));
+                            self.record_install_error(tag, e);
                         }
                     }
                     self.start_next_install();
@@ -287,13 +292,13 @@ impl Launcher {
                 }
                 Msg::Removed(tag, result) => {
                     self.removing.retain(|t| *t != tag);
-                    self.installed = backend::installed();
+                    self.refresh_installed();
                     if self.settings_save_error.is_none() {
                         self.settings.selection_from(&Settings::load());
                     }
                     self.settings.keep_installed_selection(&self.installed);
                     if let Err(e) = result {
-                        self.install_error = Some((tag, e));
+                        self.record_install_error(tag, e);
                     }
                     self.start_next_install();
                 }
@@ -303,7 +308,7 @@ impl Launcher {
                     let dropped_route = self.active_build_import_route.take();
                     let dropped = dropped_route.is_some_and(|route| route.dropped);
                     self.importing_build = false;
-                    self.installed = backend::installed();
+                    self.refresh_installed();
                     match result {
                         // Import already used the build for the selected instance on disk.
                         Ok(tag) => {
@@ -327,10 +332,11 @@ impl Launcher {
                 }
                 Msg::Pruned(gone) => {
                     if !gone.is_empty() {
-                        self.installed = backend::installed();
+                        self.refresh_installed();
                     }
                 }
                 Msg::Updates(Ok(updates)) => {
+                    self.checking_updates = false;
                     self.update_error = None;
                     self.updates = *updates;
                     if self.settings.auto_install() {
@@ -340,7 +346,10 @@ impl Launcher {
                         self.update_launcher(release);
                     }
                 }
-                Msg::Updates(Err(e)) => self.update_error = Some(e),
+                Msg::Updates(Err(e)) => {
+                    self.checking_updates = false;
+                    self.update_error = Some(e);
+                }
                 Msg::NativeRegistryConsent(inventory, reply) => {
                     native_registry_consent::show(window, inventory, reply, cx)
                 }
@@ -367,7 +376,7 @@ impl Launcher {
                         (Err(_), true) => Some(tr(native_mods::CANCELLED).into()),
                         (Err(_), false) => None,
                     };
-                    self.installed = backend::installed();
+                    self.refresh_installed();
                     self.reload_instances();
                     // A build attempt ended: an open panel reads the log it left.
                     self.native_log.stale = true;
@@ -402,10 +411,17 @@ impl Launcher {
                                 _ => None,
                             };
                             if let Some(refused) = refused {
-                                let named: Vec<String> = refused
+                                let manifest_names = native_status::enabled_names(home);
+                                let named: Vec<native_consent::NamedMod> = refused
                                     .iter()
                                     .filter(|id| !unreadable.contains(id))
-                                    .cloned()
+                                    .map(|id| {
+                                        let manifest_name = manifest_names
+                                            .iter()
+                                            .find(|(mid, _)| mid == id)
+                                            .map(|(_, name)| name.as_str());
+                                        self.native_mod_named(id, manifest_name)
+                                    })
                                     .collect();
                                 if !named.is_empty() {
                                     self.native_consent_build = None;
@@ -430,6 +446,12 @@ impl Launcher {
                     if let (Err(e), false) = (result, cancelled || no_consent) {
                         if let native_mods::Failed::Worlds(stake) = &e {
                             self.keep_stop(stake);
+                            // Build and play stopped on the worlds choice: keep the
+                            // launch intent for the backup-and-rebuild continuation,
+                            // which runs the same build again (#24311).
+                            if wanted.is_some() {
+                                self.play_after_build = wanted.clone();
+                            }
                         }
                         if let native_mods::Failed::Mods { left, .. } = &e {
                             self.native_failed_mods = left.iter().map(|l| l.id.clone()).collect();
@@ -458,6 +480,10 @@ impl Launcher {
                     }
                 }
                 Msg::LauncherUpdated(result) => {
+                    horizon_launcher::launcher_log::outcome(
+                        "Stage launcher update",
+                        result.is_ok(),
+                    );
                     let version = match &self.self_update {
                         SelfUpdate::Downloading(v, _) => v.clone(),
                         _ => String::new(),
@@ -512,6 +538,10 @@ impl Launcher {
                             let tag = self.prepare_tag.take();
                             let error =
                                 prepare_outcome(error, tag.as_deref(), backend::check_prepared);
+                            horizon_launcher::launcher_log::outcome(
+                                "Prepare game",
+                                error.is_none(),
+                            );
                             // A Play waiting for this preparation starts below once nothing
                             // else is starting; one it failed for cannot.
                             if error.is_some() {
@@ -553,6 +583,14 @@ impl Launcher {
                             // The exit thread reaped the game; its child keeps the status.
                             let client = self.client.take();
                             let stop_pressed = std::mem::take(&mut self.client_stop_pressed);
+                            if stop_pressed {
+                                horizon_launcher::launcher_log::info("Game stopped by player");
+                            } else {
+                                horizon_launcher::launcher_log::outcome(
+                                    "Game exit",
+                                    error.is_none(),
+                                );
+                            }
                             let leases_refused = client
                                 .as_ref()
                                 .is_some_and(|client| client.leases_refused.load(Ordering::SeqCst));
@@ -642,6 +680,7 @@ impl Launcher {
                                     .unwrap_or_default();
                                 let has_report = report.is_some();
                                 self.crash = Some(Crash {
+                                    home,
                                     report,
                                     summary,
                                     copied: false,
@@ -670,6 +709,9 @@ impl Launcher {
         changed |= self.native_log_read(cx);
         changed |= self.toast_tick();
         changed |= self.console.tick_copy(Instant::now());
+        if self.page == Page::Play && self.home_tab == home_tabs::HomeTab::Console {
+            self.refresh_console(cx);
+        }
         changed |= home::getting_ready_live() && !motion::still();
         changed |= specimen::wanted() && !motion::still();
         if let Some(sign_in) = &self.sign_in {
@@ -692,11 +734,15 @@ impl Launcher {
                 changed = true;
             }
         }
-        if self
-            .checked
-            .is_some_and(|at| at.elapsed() > backend::CHECK_EVERY)
+        if !self.checking_updates
+            && self
+                .checked
+                .is_some_and(|at| at.elapsed() > backend::CHECK_EVERY)
         {
             self.check_updates();
+            // The tiles switch to "Checking…": redraw without waiting for
+            // the answer.
+            changed = true;
         }
         // A Play that waited for its version, or for another start (a pre-launch command's
         // Stop among it) to finish, starts as soon as nothing else is starting.

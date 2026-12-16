@@ -638,9 +638,31 @@ impl StructureRegistry {
             })
             .collect()
     }
+    /// Keep the original full search trigger when a rule targets a ring.
+    /// Vanilla's outpost-to-village exclusion cannot reach a stronghold.
+    pub(crate) fn ring_zone_reach(&self) -> Option<i32> {
+        let is_ring = |name: &str| {
+            self.sets.iter().any(|set| {
+                set.name == name && matches!(set.placement, Placement::ConcentricRings { .. })
+            })
+        };
+        self.sets
+            .iter()
+            .any(|set| {
+                set.exclusion
+                    .as_ref()
+                    .is_some_and(|(name, _)| is_ring(name))
+                    || set
+                        .avoid
+                        .as_ref()
+                        .is_some_and(|a| a.sets.iter().any(|name| is_ring(name)))
+            })
+            .then(|| self.zone_reach())
+    }
+
     /// How far from a chunk, in chunks, deciding its starts can look at
     /// other sets' start chunks through exclusion zones: every set's zones
-    /// summed, a bound on any chain of them.
+    /// summed, a bound on chains that never revisit a set.
     pub fn zone_reach(&self) -> i32 {
         self.sets
             .iter()
@@ -978,6 +1000,14 @@ impl Piece {
             Self::Legacy(p) => p.placed_bounding_box(),
         }
     }
+    /// Whether placement can move this piece's placed box off its
+    /// `bounding_box()` ([`LegacyPiece::settles`]): pool pieces never do.
+    pub fn settles(&self) -> bool {
+        match self {
+            Self::Pool(_) => false,
+            Self::Legacy(p) => p.settles(),
+        }
+    }
     pub fn type_name(&self) -> &'static str {
         match self {
             Self::Pool(_) => "minecraft:jigsaw",
@@ -1032,6 +1062,14 @@ pub struct StructureStart {
     pub pieces: Vec<Piece>,
     /// Piece union, inflated by 12 for terrain-adapting structures.
     pub bounding_box: BoundingBox,
+    /// Union of the pieces' `bounding_box()`es as made, before the
+    /// inflation above: a position outside it is in no piece unless a
+    /// piece settles ([`Self::has_settling_piece`]), whose placed box
+    /// placement moves off its made box. `StructureStart::new` fixes
+    /// both from the pieces it is given.
+    pub pieces_bounding_box: BoundingBox,
+    /// Whether any piece settles on placement ([`Piece::settles`]).
+    pub has_settling_piece: bool,
     /// Whether any piece supplied cached terrain metadata.
     pub(crate) has_piece_beardifier: bool,
 }
@@ -1751,6 +1789,8 @@ impl StructureStart {
                 }
             }
         }
+        let pieces_bounding_box = bounding_box;
+        let has_settling_piece = pieces.iter().any(Piece::settles);
         if def.terrain != TerrainAdjustment::None {
             bounding_box = bounding_box.inflated(12, 12);
         }
@@ -1768,8 +1808,31 @@ impl StructureStart {
             references: 0,
             pieces,
             bounding_box,
+            pieces_bounding_box,
+            has_settling_piece,
             has_piece_beardifier,
         }
+    }
+    /// ([`Self::pieces_bounding_box`], [`Self::has_settling_piece`]) for
+    /// `pieces`, for a start built field by field instead of through
+    /// [`Self::new`] in tests. An empty list bounds the origin point: it
+    /// holds no piece, so no position is in one either way the gate
+    /// reads it.
+    #[cfg(test)]
+    pub(crate) fn pieces_summary(pieces: &[Piece]) -> (BoundingBox, bool) {
+        let mut union = BoundingBox::new([0; 3], [0; 3]);
+        let mut first = true;
+        let mut settles = false;
+        for piece in pieces {
+            if first {
+                union = piece.bounding_box();
+                first = false;
+            } else {
+                union.encapsulate(&piece.bounding_box());
+            }
+            settles |= piece.settles();
+        }
+        (union, settles)
     }
 }
 /// PoolAliasLookup.create.
@@ -2202,6 +2265,47 @@ mod tests {
         assert!(r.is_structure_chunk(&r.sets[set(&r, "t:other")], 0, 2, 2, &Rings::new()));
         assert!(r.is_structure_chunk(&r.sets[set(&r, "t:origin")], 0, 2, 2, &Rings::new()));
         assert!(!r.is_structure_chunk(&r.sets[set(&r, "t:origin")], 0, 3, 2, &Rings::new()));
+    }
+
+    #[test]
+    fn only_exclusions_that_can_reach_rings_extend_the_search() {
+        let spread = |extra: Value| {
+            let mut placement = json!({"type": "minecraft:random_spread",
+                "spacing": 2, "separation": 1, "salt": 0});
+            placement
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            json!({"structures": [{"structure": "t:s", "weight": 1}], "placement": placement})
+        };
+        let reach = |rule: Value| {
+            registry(
+                &[("t:s", json!({"type": "minecraft:igloo", "biomes": []}))],
+                &[
+                    (
+                        "t:rings",
+                        json!({"structures": [{"structure": "t:s", "weight": 1}],
+                        "placement": {"type": "minecraft:concentric_rings", "distance": 32,
+                            "spread": 3, "count": 128, "preferred_biomes": "#t:one", "salt": 0}}),
+                    ),
+                    (
+                        "t:a",
+                        spread(json!({"exclusion_zone": {"other_set": "t:b", "chunk_count": 10}})),
+                    ),
+                    ("t:b", spread(rule)),
+                ],
+            )
+            .ring_zone_reach()
+        };
+        assert_eq!(reach(json!({})), None);
+        assert_eq!(
+            reach(json!({"exclusion_zone": {"other_set": "t:rings", "chunk_count": 2}})),
+            Some(12)
+        );
+        assert_eq!(
+            reach(json!({"horizon:exclusion_zone": {"other_sets": ["t:rings"], "chunk_count": 3}})),
+            Some(13)
+        );
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! drawing so the parity fixture can compare them with the vanilla client.
 use crate::{font::Font, text::Text};
 use horizon_core::random::{LegacyRandom, RandomSource};
-pub use mod_api::client::hud_layout::{Blend, HealthInputs, HeartKind, PoseOp};
+pub use mod_api::client::hud_layout::{Blend, GuiVertex, HealthInputs, HeartKind, PoseOp};
 use smallvec::{SmallVec, smallvec};
 use std::borrow::Cow;
 
@@ -105,6 +105,21 @@ pub enum GuiDraw {
     Push(Vec<PoseOp>),
     /// `pose().popMatrix()`.
     Pop,
+    /// `PlayerFaceExtractor.extractRenderState`: a player's skin face by UUID,
+    /// with optional hat layer, vertical flip, and ARGB tint.
+    PlayerFace {
+        uuid: u128,
+        x: i32,
+        y: i32,
+        size: i32,
+        hat: bool,
+        flip: bool,
+        color: u32,
+    },
+    /// Untextured triangles with a straight-alpha ARGB colour per corner, in the current pose
+    /// and clip. Either winding draws. If any corner is non-finite (before or after the pose),
+    /// nothing from this command is drawn.
+    Triangles(Vec<[GuiVertex; 3]>),
 }
 
 /// A JOML `Matrix3x2f` as `[m00, m01, m10, m11, m20, m21]`.
@@ -142,14 +157,30 @@ pub const WHITE: u32 = 0xFFFF_FFFF;
 pub fn draws_top(draws: &[GuiDraw]) -> Option<i32> {
     draws
         .iter()
-        .filter_map(|d| match *d {
+        .filter_map(|d| match d {
             GuiDraw::Sprite { y, .. }
             | GuiDraw::AtlasSprite { y, .. }
             | GuiDraw::Blit { y, .. }
             | GuiDraw::Texture { y, .. }
             | GuiDraw::Text { y, .. }
-            | GuiDraw::Item { y, .. } => Some(y),
-            GuiDraw::Fill { y0, .. } | GuiDraw::FillGradient { y0, .. } => Some(y0),
+            | GuiDraw::Item { y, .. }
+            | GuiDraw::PlayerFace { y, .. } => Some(*y),
+            GuiDraw::Fill { y0, .. } | GuiDraw::FillGradient { y0, .. } => Some(*y0),
+            GuiDraw::Triangles(tris) => {
+                let mut min_y: Option<f32> = None;
+                for tri in tris {
+                    for v in tri {
+                        if !v.pos[0].is_finite() || !v.pos[1].is_finite() {
+                            return None;
+                        }
+                        min_y = Some(match min_y {
+                            Some(cur) => cur.min(v.pos[1]),
+                            None => v.pos[1],
+                        });
+                    }
+                }
+                min_y.map(|y| y.floor() as i32)
+            }
             GuiDraw::Push(_) | GuiDraw::Pop => None,
         })
         .min()
@@ -880,7 +911,13 @@ pub fn paint_with_scratch(
     draws: &[GuiDraw],
     scratch: &mut crate::hud::HudGlyphScratch,
 ) {
-    paint_translated_with_scratch(batch, atlas, draws, [0.0; 2], scratch);
+    paint_translated_with_scratch(batch, atlas, draws, [0.0; 2], scratch, None);
+}
+
+/// Skin texture lookup for [`GuiDraw::PlayerFace`] calls.
+pub trait GuiFaces {
+    /// Atlas sprite key for `uuid`'s skin (downloaded skin once resident, else default skin).
+    fn face_skin(&mut self, uuid: u128) -> String;
 }
 
 /// Paints the same calls starting at `translation` instead of the origin.
@@ -894,7 +931,53 @@ pub fn paint_translated(
         return;
     }
     let mut scratch = crate::hud::HudGlyphScratch::new();
-    paint_translated_with_scratch(batch, atlas, draws, translation, &mut scratch);
+    paint_translated_with_scratch(batch, atlas, draws, translation, &mut scratch, None);
+}
+
+/// Paints the same calls starting at `translation`, resolving [`GuiDraw::PlayerFace`] through
+/// `faces`.
+pub fn paint_translated_with_faces(
+    batch: &mut crate::hud::HudBatch,
+    atlas: &crate::hud::HudAtlas,
+    draws: &[GuiDraw],
+    translation: [f32; 2],
+    faces: &mut dyn GuiFaces,
+) {
+    if draws.is_empty() {
+        return;
+    }
+    let mut scratch = crate::hud::HudGlyphScratch::new();
+    paint_translated_with_scratch(batch, atlas, draws, translation, &mut scratch, Some(faces));
+}
+
+fn blit_textured(
+    batch: &mut crate::hud::HudBatch,
+    atlas: &crate::hud::HudAtlas,
+    texture: &str,
+    rect: [i32; 4],
+    uv: [f32; 2],
+    src: [i32; 2],
+    tex: [i32; 2],
+    color: u32,
+) {
+    let Some(mut r) = atlas.sprites.get(texture).copied() else {
+        return;
+    };
+    let (du, dv) = (r.u1 - r.u0, r.v1 - r.v0);
+    let u0 = r.u0 + du * uv[0] / tex[0] as f32;
+    let v0 = r.v0 + dv * uv[1] / tex[1] as f32;
+    r.u1 = r.u0 + du * (uv[0] + src[0] as f32) / tex[0] as f32;
+    r.v1 = r.v0 + dv * (uv[1] + src[1] as f32) / tex[1] as f32;
+    r.u0 = u0;
+    r.v0 = v0;
+    batch.rect_uv(
+        rect[0] as f32,
+        rect[1] as f32,
+        rect[2] as f32,
+        rect[3] as f32,
+        r,
+        abgr(color),
+    );
 }
 
 /// [`paint_translated`], reusing `scratch` for staged glyphs.
@@ -904,6 +987,7 @@ fn paint_translated_with_scratch(
     draws: &[GuiDraw],
     [dx, dy]: [f32; 2],
     scratch: &mut crate::hud::HudGlyphScratch,
+    mut faces: Option<&mut dyn GuiFaces>,
 ) {
     if draws.is_empty() {
         return;
@@ -972,7 +1056,7 @@ fn paint_translated_with_scratch(
                 };
                 let found = match effect {
                     true => atlas.sprite_or_missing(key),
-                    false => atlas.sprites.get(key).copied(),
+                    false => atlas.gui_sprite_or_packed(sprite, key),
                 };
                 let Some(mut r) = found else {
                     continue;
@@ -1027,17 +1111,16 @@ fn paint_translated_with_scratch(
                 tex,
                 color,
             } => {
-                let Some(mut r) = atlas.sprites.get(texture.as_ref()).copied() else {
-                    continue;
-                };
-                let (du, dv) = (r.u1 - r.u0, r.v1 - r.v0);
-                let u0 = r.u0 + du * uv[0] / tex[0] as f32;
-                let v0 = r.v0 + dv * uv[1] / tex[1] as f32;
-                r.u1 = r.u0 + du * (uv[0] + src[0] as f32) / tex[0] as f32;
-                r.v1 = r.v0 + dv * (uv[1] + src[1] as f32) / tex[1] as f32;
-                r.u0 = u0;
-                r.v0 = v0;
-                batch.rect_uv(*x as f32, *y as f32, *w as f32, *h as f32, r, abgr(*color));
+                blit_textured(
+                    batch,
+                    atlas,
+                    texture.as_ref(),
+                    [*x, *y, *w, *h],
+                    *uv,
+                    *src,
+                    *tex,
+                    *color,
+                );
             }
             GuiDraw::Blit { .. } | GuiDraw::Item { .. } => {}
             GuiDraw::Texture {
@@ -1125,6 +1208,72 @@ fn paint_translated_with_scratch(
                     stack.pop();
                 }
             }
+            GuiDraw::PlayerFace {
+                uuid,
+                x,
+                y,
+                size,
+                hat,
+                flip,
+                color,
+            } => {
+                let Some(faces) = faces.as_deref_mut() else {
+                    continue;
+                };
+                let skin = faces.face_skin(*uuid);
+                let mut blits = Vec::with_capacity(if *hat { 2 } else { 1 });
+                crate::tab_list::face(&mut blits, &skin, *x, *y, *size, *hat, *flip, *color);
+                for blit in blits {
+                    if let GuiDraw::Blit {
+                        texture,
+                        x,
+                        y,
+                        w,
+                        h,
+                        uv,
+                        src,
+                        tex,
+                        color,
+                        ..
+                    } = blit
+                    {
+                        blit_textured(
+                            batch,
+                            atlas,
+                            texture.as_ref(),
+                            [x, y, w, h],
+                            uv,
+                            src,
+                            tex,
+                            color,
+                        );
+                    }
+                }
+            }
+            GuiDraw::Triangles(tris) => {
+                let all_finite = tris.iter().all(|tri| {
+                    tri.iter().all(|v| {
+                        let [x, y] = v.pos;
+                        if !x.is_finite() || !y.is_finite() {
+                            return false;
+                        }
+                        if pose != IDENTITY {
+                            let px = pose[0] * x + pose[2] * y + pose[4];
+                            let py = pose[1] * x + pose[3] * y + pose[5];
+                            px.is_finite() && py.is_finite()
+                        } else {
+                            true
+                        }
+                    })
+                });
+                if all_finite {
+                    for tri in tris {
+                        let corners = [tri[0].pos, tri[1].pos, tri[2].pos];
+                        let colors = [abgr(tri[0].argb), abgr(tri[1].argb), abgr(tri[2].argb)];
+                        batch.fill_triangle_shaded(atlas, corners, colors);
+                    }
+                }
+            }
         }
         if pose != IDENTITY {
             for v in &mut batch.vertices[start..] {
@@ -1156,6 +1305,14 @@ fn opaque(color: u32) -> u32 {
 #[cfg(test)]
 #[path = "hud_layout_gradient_tests.rs"]
 mod gradient_tests;
+
+#[cfg(test)]
+#[path = "hud_layout_face_tests.rs"]
+mod face_tests;
+
+#[cfg(test)]
+#[path = "hud_layout_triangle_tests.rs"]
+mod triangle_tests;
 
 #[cfg(test)]
 mod pose_tests {

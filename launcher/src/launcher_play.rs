@@ -62,7 +62,7 @@ impl Launcher {
             .map_or_else(|| instances::DEFAULT.into(), |i| i.id.clone());
         match instances::manual_install_target(id) {
             Ok(target) => self.queue_install(release.clone(), InstallSource::Manual(target)),
-            Err(e) => self.install_error = Some((release.tag.clone(), e)),
+            Err(e) => self.record_install_error(release.tag.clone(), e),
         }
     }
 
@@ -83,18 +83,20 @@ impl Launcher {
         let preparing = self
             .prepare_tag
             .as_deref()
-            .map(|tag| (tag, backend::prepared_in(tag)));
+            .map(|tag| (tag.to_owned(), backend::prepared_in(tag)));
         while let Some(QueuedInstall { release, source }) = take_next_install(
             &mut self.install_queue,
             &self.removing,
-            preparing.as_ref().map(|(tag, base)| (*tag, base.as_str())),
+            preparing
+                .as_ref()
+                .map(|(tag, base)| (tag.as_str(), base.as_str())),
         ) {
             match source {
                 InstallSource::Instance => {
                     // A different window may already have supplied an instance's queued build.
                     if backend::is_installed(&release.tag) {
                         if !self.installed.contains(&release.tag) {
-                            self.installed = backend::installed();
+                            self.refresh_installed();
                         }
                         self.stable_install
                             .take_if(|stable| stable.tag == release.tag);
@@ -869,8 +871,7 @@ impl Launcher {
                 }
                 result
             };
-            play_step::say(&tx, "starting the game", tr("Starting the game…").into());
-            let _ = tx.send(Msg::Session(session));
+            send_game_session(&tx, session);
         });
     }
 
@@ -1011,6 +1012,18 @@ impl Launcher {
     }
 }
 
+/// On refusal, leave the failed sign-in as the last step in both the log and the window.
+fn send_game_session(
+    tx: &Sender<Msg>,
+    session: Result<Option<account::GameSession>, account::NoOwner>,
+) {
+    if session.is_ok() {
+        horizon_launcher::launcher_log::info("Play: starting the game");
+        play_step::say(tx, "starting the game", tr("Starting the game…").into());
+    }
+    let _ = tx.send(Msg::Session(session));
+}
+
 fn clear_install_error_for(error: &mut Option<(String, String)>, tag: &str) {
     error.take_if(|(failed, _)| failed == tag);
 }
@@ -1080,6 +1093,17 @@ mod tests {
         InstallSource, QueuedInstall, QueuedPlay, Release, VecDeque,
     };
 
+    #[test]
+    fn a_refused_session_never_announces_game_start() {
+        use super::{send_game_session, Msg};
+        let (tx, rx) = std::sync::mpsc::channel();
+        send_game_session(&tx, Err(Default::default()));
+        send_game_session(&tx, Ok(None));
+        assert!(matches!(rx.try_recv(), Ok(Msg::Session(Err(_)))));
+        assert!(matches!(rx.try_recv(), Ok(Msg::PlayStep(_))));
+        assert!(matches!(rx.try_recv(), Ok(Msg::Session(Ok(None)))));
+    }
+
     fn queued() -> Option<(String, String)> {
         Some(("nightly-2026-11-19".into(), "instance-1".into()))
     }
@@ -1094,6 +1118,7 @@ mod tests {
             asset: Some(("fixture".into(), 1)),
             prerelease: false,
             nightly: None,
+            minecraft: None,
         };
         QueuedInstall { release, source }
     }

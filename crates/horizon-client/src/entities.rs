@@ -110,7 +110,8 @@ mod item_no_physics;
 pub mod nameplate;
 mod obstacles;
 pub use fluids::{
-    fall_reset_hit, fluid_flow, update_entity_fluids, update_entity_water, water_clip,
+    fall_reset_hit, fluid_flow, update_entity_fluids, update_entity_fluids_with_budget,
+    update_entity_water, water_clip,
 };
 pub use item_merge::{ItemCells, merge_with_neighbours};
 pub use obstacles::ObstacleGrid;
@@ -293,6 +294,9 @@ pub struct ItemEntity {
     /// `Entity.random`, after the constructor's draws: `moveTowardsClosestSpace`
     /// takes an item's escape speed from it.
     pub random: horizon_core::random::EntityRandom,
+    /// What `entity_size` answered for its standing pose and vanilla size (`EntityEvent.Size`):
+    /// `dims` and `bounds` use it while it holds.
+    pub size_answer: Option<crate::pose::SizeAnswer>,
 }
 /// What `Entity.doWaterSplashEffect` asks the level to do for a dropped item.
 /// Particles are drawn on the client (`Level.addParticle` is empty on the
@@ -598,13 +602,40 @@ impl ItemEntity {
     /// Vanilla's `eyeHeight` is a `float`, widened to `double` by
     /// `Entity.getEyeY`, so this is the widened `f32`, not the `f64` literal.
     pub const EYE_HEIGHT: f64 = 0.2125f32 as f64;
+    /// Vanilla `[width, height, eye_height]` (`EntityType.ITEM`).
+    pub fn vanilla_dims(&self) -> [f32; 3] {
+        [
+            Self::WIDTH as f32,
+            Self::WIDTH as f32,
+            Self::EYE_HEIGHT as f32,
+        ]
+    }
+    /// Effective `[width, height, eye_height]`, applying a holding `entity_size` answer.
+    pub fn dims(&self) -> [f32; 3] {
+        let vanilla = self.vanilla_dims();
+        self.size_answer
+            .and_then(|answer| answer.holds(mod_api::Pose::Standing, vanilla))
+            .unwrap_or(vanilla)
+    }
+    pub fn width(&self) -> f32 {
+        self.dims()[0]
+    }
+    pub fn height(&self) -> f32 {
+        self.dims()[1]
+    }
+    pub fn eye_height(&self) -> f64 {
+        let vanilla = self.vanilla_dims();
+        self.size_answer
+            .and_then(|answer| answer.holds(mod_api::Pose::Standing, vanilla))
+            .map_or(Self::EYE_HEIGHT, |[_, _, e]| f64::from(e))
+    }
     /// `Entity.getLightProbePosition(partialTick)` for a dropped item: the eye
     /// position (`getEyePosition`) over the position drawn this frame
     /// (`getPosition(partialTick)`), not this tick's own.
     pub fn light_probe(&self, partial: f64) -> [f64; 3] {
         [
             self.previous.x + (self.position.x - self.previous.x) * partial,
-            self.previous.y + (self.position.y - self.previous.y) * partial + Self::EYE_HEIGHT,
+            self.previous.y + (self.position.y - self.previous.y) * partial + self.eye_height(),
             self.previous.z + (self.position.z - self.previous.z) * partial,
         ]
     }
@@ -618,16 +649,30 @@ impl ItemEntity {
         let block = if self.fire_ticks > 0 { 15 } else { light & 15 };
         (u32::from(light >> 4) * 16) | ((u32::from(block) * 16) << 8)
     }
+    #[inline]
     pub fn bounds(&self) -> Aabb {
-        let h = Self::WIDTH / 2.0;
-        Aabb::new(
-            Vec3::new(self.position.x - h, self.position.y, self.position.z - h),
-            Vec3::new(
-                self.position.x + h,
-                self.position.y + Self::WIDTH,
-                self.position.z + h,
-            ),
-        )
+        let [w, height, _] = self.dims();
+        let h = f64::from(w) / 2.0;
+        let fh = f64::from(height);
+        let position = self.position;
+        let (min, max) = (
+            Vec3::new(position.x - h, position.y, position.z - h),
+            Vec3::new(position.x + h, position.y + fh, position.z + h),
+        );
+        // With a finite, non-negative size (mod answers are bounded to that
+        // at ask time, and vanilla is) and a non-NaN position, the corners
+        // are ordered and `Aabb::new`'s Java min/max return them unchanged.
+        // Otherwise (a NaN position collapses that axis to its min corner
+        // under `new`) keep the long way.
+        if position.x.is_nan()
+            || position.y.is_nan()
+            || position.z.is_nan()
+            || !(h >= 0.0 && h.is_finite() && fh >= 0.0 && fh.is_finite())
+        {
+            Aabb::new(min, max)
+        } else {
+            Aabb::new_ordered(min, max)
+        }
     }
     /// `ItemEntity.hurtServer`'s health: `amount` off the health, and an item
     /// whose health reaches 0 is destroyed at once (`ItemStack.onDestroyed`,
@@ -679,7 +724,7 @@ impl ItemEntity {
             // The splash draws from the item's own random, which its escape speed
             // (`moveTowardsClosestSpace`) also draws from: the fuzzer's rows show
             // vanilla's escape value 62 steps further along that random per water entry.
-            let width = Self::WIDTH as f32;
+            let width = self.width();
             water_splash_effect(self.position, velocity, width, &mut self.random, splash);
         }
         self.was_touching_water = in_water;
@@ -869,7 +914,7 @@ impl ItemEntity {
         }
         let dx = (x + 0.5 - self.position.x).abs();
         let dz = (z + 0.5 - self.position.z).abs();
-        let overlap = 0.4375 + Self::WIDTH / 2.0;
+        let overlap = 0.4375 + f64::from(self.width()) / 2.0;
         if dx + 1.0e-7 <= overlap && dz + 1.0e-7 <= overlap {
             return;
         }
@@ -915,8 +960,6 @@ pub(crate) fn lava_cauldron_contacts(
     registry: &horizon_world::registry::BlockRegistry,
     bounds: Aabb,
 ) -> usize {
-    use horizon_core::geometry::ShapeOp;
-    static SHAPE: std::sync::OnceLock<VoxelShape> = std::sync::OnceLock::new();
     let epsilon = f64::from(1e-5_f32);
     let mut contacts = 0;
     let candidates = bounds.deflate(Vec3::new(epsilon, epsilon, epsilon));
@@ -931,41 +974,75 @@ pub(crate) fn lava_cauldron_contacts(
                 {
                     continue;
                 }
-                let shape = SHAPE.get_or_init(|| {
-                    let cuboid = |x0, y0, z0, x1, y1, z1| {
-                        VoxelShape::from_box(Aabb::new(
-                            Vec3::new(x0 / 16.0, y0 / 16.0, z0 / 16.0),
-                            Vec3::new(x1 / 16.0, y1 / 16.0, z1 / 16.0),
-                        ))
-                        .expect("valid cauldron box")
-                    };
-                    let mut solid = VoxelShape::block();
-                    // AbstractCauldronBlock.SHAPE: the openings under its feet
-                    // and its hollow centre are cut out of the unit block.
-                    for hole in [
-                        cuboid(0.0, 0.0, 4.0, 16.0, 3.0, 12.0),
-                        cuboid(4.0, 0.0, 0.0, 12.0, 3.0, 16.0),
-                        cuboid(2.0, 0.0, 2.0, 14.0, 3.0, 14.0),
-                        cuboid(2.0, 4.0, 2.0, 14.0, 16.0, 14.0),
-                    ] {
-                        solid = solid
-                            .join(&hole, ShapeOp::ONLY_FIRST)
-                            .expect("valid cauldron cutout");
-                    }
-                    solid
-                        .join(&cuboid(2.0, 4.0, 2.0, 14.0, 15.0, 14.0), ShapeOp::OR)
-                        .expect("valid filled cauldron")
-                });
-                let local = bounds.move_by(Vec3::new(-f64::from(x), -f64::from(y), -f64::from(z)));
-                // Only block enumeration uses the deflated box. The actual
-                // shape contact follows Entity.collidedWithShapeMovingFrom.
-                if local.collided_along_vector(Vec3::ZERO, shape.boxes()) {
+                if touches_lava_cauldron(BlockPos::new(x, y, z), bounds, Vec3::ZERO) {
                     contacts += 1;
                 }
             }
         }
     }
     contacts
+}
+
+/// `Entity.checkInsideBlocks` for a vehicle's move. The first effects pass
+/// walks the recorded move axis by axis; the second uses old to current.
+pub fn swept_lava_cauldrons(
+    world: &World,
+    registry: &horizon_world::registry::BlockRegistry,
+    bounds: impl Fn(Vec3) -> Aabb + Copy,
+    from: Vec3,
+    to: Vec3,
+    original: Option<Vec3>,
+) -> usize {
+    if from == to {
+        return lava_cauldron_contacts(world, registry, bounds(to));
+    }
+    let mut hits = 0;
+    crate::falling_block::inside_blocks(bounds, from, to, original, |p, _, start, end| {
+        let inside = registry
+            .state(world.block(p.x, p.y, p.z))
+            .is_some_and(|s| s.name == "minecraft:lava_cauldron")
+            && touches_lava_cauldron(p, bounds(start), end.subtract(start));
+        hits += usize::from(inside);
+        inside
+    });
+    hits
+}
+
+/// `Entity.collidedWithShapeMovingFrom` for a lava cauldron reached by the
+/// block walk. Only enumeration deflates the box, not this shape test.
+pub fn touches_lava_cauldron(at: BlockPos, bounds: Aabb, delta: Vec3) -> bool {
+    use horizon_core::geometry::ShapeOp;
+    static SHAPE: std::sync::LazyLock<VoxelShape> = std::sync::LazyLock::new(|| {
+        let cuboid = |x0, y0, z0, x1, y1, z1| {
+            VoxelShape::from_box(Aabb::new(
+                Vec3::new(x0 / 16.0, y0 / 16.0, z0 / 16.0),
+                Vec3::new(x1 / 16.0, y1 / 16.0, z1 / 16.0),
+            ))
+            .expect("valid cauldron box")
+        };
+        let mut solid = VoxelShape::block();
+        // AbstractCauldronBlock.SHAPE: the openings under its feet
+        // and its hollow centre are cut out of the unit block.
+        for hole in [
+            cuboid(0.0, 0.0, 4.0, 16.0, 3.0, 12.0),
+            cuboid(4.0, 0.0, 0.0, 12.0, 3.0, 16.0),
+            cuboid(2.0, 0.0, 2.0, 14.0, 3.0, 14.0),
+            cuboid(2.0, 4.0, 2.0, 14.0, 16.0, 14.0),
+        ] {
+            solid = solid
+                .join(&hole, ShapeOp::ONLY_FIRST)
+                .expect("valid cauldron cutout");
+        }
+        solid
+            .join(&cuboid(2.0, 4.0, 2.0, 14.0, 15.0, 14.0), ShapeOp::OR)
+            .expect("valid filled cauldron")
+    });
+    let local = bounds.move_by(Vec3::new(
+        -f64::from(at.x),
+        -f64::from(at.y),
+        -f64::from(at.z),
+    ));
+    local.collided_along_vector(delta, SHAPE.boxes())
 }
 /// `ExperienceOrbRenderer.submit`'s billboard before its 0.3 scale, in the
 /// order of its four `vertex` calls (bottom left, bottom right, top right, top
@@ -996,7 +1073,8 @@ pub struct ExperienceOrb {
     /// `ExperienceOrb.DATA_VALUE`: an int that a save or command can leave at
     /// 0 or below, which a pickup turns into no experience.
     pub value: i32,
-    pub age: u32,
+    /// `ExperienceOrb.age`: a negative saved age extends the time until 6000.
+    pub age: i32,
     pub on_ground: bool,
     /// `ExperienceOrb.count`: orbs merged into this one; each pickup gives
     /// `value` once and takes one off.
@@ -1017,6 +1095,9 @@ pub struct ExperienceOrb {
     pub fire_ticks: i32,
     /// `Entity.fallDistance` (`fall_distance` in its save).
     pub fall_distance: f64,
+    /// What `entity_size` answered for its standing pose and vanilla size (`EntityEvent.Size`):
+    /// `dims` and `bounds` use it while it holds.
+    pub size_answer: Option<crate::pose::SizeAnswer>,
 }
 /// An orb's `Entity.move` this tick, for the fall bookkeeping its caller
 /// finishes (the long-move cast, `checkFallDamage`'s HIT_GROUND).
@@ -1029,6 +1110,8 @@ pub struct OrbMove {
     /// A bubble column the orb is inside reset its fall after the move
     /// (`Entity.onInsideBubbleColumn`).
     pub reset_fall: bool,
+    /// `LavaCauldronBlock.entityInside` queued `CLEAR_FREEZE`.
+    pub clear_freeze: bool,
 }
 impl ExperienceOrb {
     /// A fresh orb (`new ExperienceOrb(level, pos, motion, value)`): full
@@ -1054,6 +1137,7 @@ impl ExperienceOrb {
             following: None,
             fall_distance: 0.0,
             fire_ticks: 0,
+            size_answer: None,
         }
     }
     /// `PersistentEntitySectionManager.Callback.onMove` appends to the new section.
@@ -1076,6 +1160,20 @@ impl ExperienceOrb {
         self.health = (self.health as f32 - damage) as i32;
         self.health <= 0
     }
+    /// Vanilla `[width, height, eye_height]` (`EntityType.EXPERIENCE_ORB`).
+    pub fn vanilla_dims(&self) -> [f32; 3] {
+        [0.5_f32, 0.5_f32, 0.5_f32 * 0.85_f32]
+    }
+    /// Effective `[width, height, eye_height]`, applying a holding `entity_size` answer.
+    pub fn dims(&self) -> [f32; 3] {
+        let vanilla = self.vanilla_dims();
+        self.size_answer
+            .and_then(|answer| answer.holds(mod_api::Pose::Standing, vanilla))
+            .unwrap_or(vanilla)
+    }
+    pub fn eye_height(&self) -> f64 {
+        f64::from(self.dims()[2])
+    }
     /// The box of an orb whose `position` (the bottom of the box) is `at`.
     pub fn box_at(at: Vec3) -> Aabb {
         let h = 0.25;
@@ -1085,7 +1183,13 @@ impl ExperienceOrb {
         )
     }
     pub fn bounds(&self) -> Aabb {
-        Self::box_at(self.position)
+        let [w, height, _] = self.dims();
+        let h = f64::from(w) / 2.0;
+        let at = self.position;
+        Aabb::new(
+            Vec3::new(at.x - h, at.y, at.z - h),
+            Vec3::new(at.x + h, at.y + f64::from(height), at.z + h),
+        )
     }
     /// `ExperienceOrb.unstuckIfPossible`, which the orb's constructor runs as
     /// `if (!level.noCollision(box)) unstuckIfPossible(box.getSize())`: the free
@@ -1162,7 +1266,7 @@ impl ExperienceOrb {
     /// one its eye is in. An orb's box is half a block, so its eye is
     /// `0.5 * 0.85` above its feet (`EntityDimensions.defaultEyeHeight`).
     pub fn light_probe_y(&self) -> f64 {
-        self.position.y + 0.5 * 0.85
+        self.position.y + self.eye_height()
     }
     /// `ExperienceOrbRenderer.getBlockLightLevel` over `EntityRenderer`'s
     /// packing: the level's block light raised by 7 and clamped, the sky
@@ -1238,13 +1342,14 @@ impl ExperienceOrb {
             border,
             fluids,
             context,
-            on_sound,
+            Some(on_sound),
             entities,
             &mut |_, _| false,
         )
     }
 
-    /// As `tick_among`, consulting the hook at each actual lava hit.
+    /// `ExperienceOrb.tick` as in `tick_among`, consulting the hook at
+    /// each actual hurt. A silent orb has no sound callback or pitch draw.
     #[allow(clippy::too_many_arguments)]
     pub fn tick_among_with_hook(
         &mut self,
@@ -1257,7 +1362,7 @@ impl ExperienceOrb {
         border: Option<&BorderGeometry>,
         fluids: &crate::motion::FluidResources,
         context: &horizon_world::native_load_context::LoopContext,
-        on_sound: &mut dyn FnMut([f64; 3], f32),
+        on_sound: Option<&mut dyn FnMut([f64; 3], f32)>,
         entities: &[Aabb],
         invulnerable: &mut dyn FnMut(&mut World, &str) -> bool,
     ) -> (bool, OrbMove) {
@@ -1289,7 +1394,7 @@ impl ExperienceOrb {
         border: Option<&BorderGeometry>,
         fluids: &crate::motion::FluidResources,
         context: &horizon_world::native_load_context::LoopContext,
-        on_sound: &mut dyn FnMut([f64; 3], f32),
+        on_sound: Option<&mut dyn FnMut([f64; 3], f32)>,
         entities: &[Aabb],
         invulnerable: &mut dyn FnMut(&mut W, &str) -> bool,
     ) -> (bool, OrbMove) {
@@ -1428,31 +1533,40 @@ impl ExperienceOrb {
         // after the move counted it (the caller's `OrbMove::reset_fall`).
         let mut reset_fall = false;
         let mut velocity = self.velocity;
-        orb_inside_blocks(self.previous, self.position, wanted, |p, _, _, precise| {
-            // A bubble column's inside shape is the whole block: reaching it is inside it
-            // (and counts it), but `BubbleColumnBlock.entityInside` pushes only on a precise
-            // visit.
-            let Some(column) =
-                crate::motion::bubble_column_at_fluids(world, fluids, facts, collision, p)
-            else {
-                return false;
-            };
-            if precise {
-                reset_fall |= column.push(&mut velocity);
-            }
-            true
-        });
+        let dims = crate::pose::Dimensions::from_array(self.dims());
+        orb_inside_blocks(
+            dims,
+            self.previous,
+            self.position,
+            wanted,
+            |p, _, _, precise| {
+                // A bubble column's inside shape is the whole block: reaching it is inside it
+                // (and counts it), but `BubbleColumnBlock.entityInside` pushes only on a precise
+                // visit.
+                let Some(column) =
+                    crate::motion::bubble_column_at_fluids(world, fluids, facts, collision, p)
+                else {
+                    return false;
+                };
+                if precise {
+                    reset_fall |= column.push(&mut velocity);
+                }
+                true
+            },
+        );
         self.velocity = velocity;
-        let discarded = server
-            && !burnt_out
-            && self.apply_lava_contact_damage_inner(
+        let (discarded, clear_freeze) = if server && !burnt_out {
+            self.apply_lava_contact_damage_inner(
                 world,
                 fluids,
                 wanted,
                 next_float,
                 on_sound,
                 invulnerable,
-            );
+            )
+        } else {
+            (false, false)
+        };
         // `float friction = getAirDrag()` (0.98F), the ground's block
         // friction multiplied in as a float, widened once for the scale.
         let mut friction = 0.98_f32;
@@ -1482,10 +1596,12 @@ impl ExperienceOrb {
             moved,
             in_water,
             reset_fall,
+            clear_freeze,
         };
         (!discarded && !burnt_out && self.age < 6000, step)
     }
-    /// `LavaFluid.entityInside` -> `Entity.lavaHurt`: four damage on the
+    /// `LavaCauldronBlock.entityInside` and `LavaFluid.entityInside` ->
+    /// `Entity.lavaHurt`: four damage on the
     /// server, through the orb's existing hurt/discard policy, playing the generic
     /// burn sound (`minecraft:entity.generic.burn`, volume 0.4, pitch 2.0 + random * 0.4)
     /// on each hurt contact. This is separate from the lava impulse at the start of the tick.
@@ -1503,35 +1619,48 @@ impl ExperienceOrb {
             fluids,
             wanted,
             next_float,
-            on_sound,
+            Some(on_sound),
             &mut |_, _| false,
         )
+        .0
     }
 
+    /// Returns whether the orb was discarded and whether to clear freeze.
     fn apply_lava_contact_damage_inner<W: std::ops::Deref<Target = World>>(
         &mut self,
         world: &mut W,
         fluids: &crate::motion::FluidResources,
         wanted: Vec3,
         next_float: &mut dyn FnMut() -> f32,
-        on_sound: &mut dyn FnMut([f64; 3], f32),
+        mut on_sound: Option<&mut dyn FnMut([f64; 3], f32)>,
         invulnerable: &mut dyn FnMut(&mut W, &str) -> bool,
-    ) -> bool {
-        let contacts = orb_lava_contacts(self.previous, self.position, wanted, |p| {
-            let fluid = fluids.fluid(world.block(p.x, p.y, p.z));
-            if !fluid
-                .kind()
-                .same_family(horizon_world::fluid::FluidKind::Lava)
-            {
-                return None;
-            }
-            let above = fluids.fluid(world.block(p.x, p.y + 1, p.z));
-            Some(if fluid.kind().same_family(above.kind()) {
-                1.0
-            } else {
-                f64::from(fluid.own_height())
-            })
-        });
+    ) -> (bool, bool) {
+        let dims = crate::pose::Dimensions::from_array(self.dims());
+        let (contacts, cauldron) =
+            orb_lava_contacts(dims, self.previous, self.position, wanted, |p| {
+                let state = world.block(p.x, p.y, p.z);
+                if Some(state) == fluids.lava_cauldron {
+                    return Some(OrbLava::Cauldron);
+                }
+                let fluid = fluids.fluid(state);
+                if !fluid
+                    .kind()
+                    .same_family(horizon_world::fluid::FluidKind::Lava)
+                {
+                    return None;
+                }
+                let above = fluids.fluid(world.block(p.x, p.y + 1, p.z));
+                Some(OrbLava::Fluid(if fluid.kind().same_family(above.kind()) {
+                    1.0
+                } else {
+                    f64::from(fluid.own_height())
+                }))
+            });
+        // `LavaCauldronBlock.entityInside`: ignition precedes even a refused
+        // hurt. No fluid impulse, current or fall-distance change.
+        if cauldron {
+            self.fire_ticks = self.fire_ticks.max(300);
+        }
         for _ in 0..contacts {
             // Entity.lavaHurt: the burn sound (and its pitch draw) only for a
             // hurt `hurtServer` took; an Invulnerable orb's refusal makes none.
@@ -1539,13 +1668,15 @@ impl ExperienceOrb {
                 continue;
             }
             let dead = self.hurt(4.0);
-            let pitch = 2.0 + next_float() * 0.4;
-            on_sound([self.position.x, self.position.y, self.position.z], pitch);
+            if let Some(play) = &mut on_sound {
+                let pitch = 2.0 + next_float() * 0.4;
+                play([self.position.x, self.position.y, self.position.z], pitch);
+            }
             if dead {
-                return true;
+                return (true, cauldron);
             }
         }
-        false
+        (false, cauldron)
     }
     /// `Entity.moveTowardsClosestSpace` from the middle of the orb's box:
     /// towards the nearest side of its block (north, south, west, east or
@@ -1741,8 +1872,24 @@ pub struct Painting {
     pub height: i32,
     /// BlockAttachedEntity.checkInterval.
     pub check_interval: u32,
+    /// What `entity_size` answered for its standing pose and vanilla size (`EntityEvent.Size`).
+    pub size_answer: Option<crate::pose::SizeAnswer>,
 }
 impl Painting {
+    /// Vanilla `[width, height, eye_height]` (`EntityType.PAINTING`).
+    pub fn vanilla_dims(&self) -> [f32; 3] {
+        [0.5_f32, 0.5_f32, 0.5_f32 * 0.85_f32]
+    }
+    /// Effective `[width, height, eye_height]`, applying a holding `entity_size` answer.
+    pub fn dims(&self) -> [f32; 3] {
+        let vanilla = self.vanilla_dims();
+        self.size_answer
+            .and_then(|answer| answer.holds(mod_api::Pose::Standing, vanilla))
+            .unwrap_or(vanilla)
+    }
+    pub fn eye_height(&self) -> f64 {
+        f64::from(self.dims()[2])
+    }
     pub fn step(&self) -> [i32; 3] {
         [[0, 0, 1], [-1, 0, 0], [0, 0, -1], [1, 0, 0]][usize::from(self.facing & 3)]
     }
@@ -1750,7 +1897,8 @@ impl Painting {
     pub fn left(&self) -> [i32; 3] {
         [[1, 0, 0], [0, 0, 1], [-1, 0, 0], [0, 0, -1]][usize::from(self.facing & 3)]
     }
-    /// Painting.calculateBoundingBox: (min, max).
+    /// Painting.calculateBoundingBox: (min, max), or the `entity_size` answer's
+    /// box centered on the painting when a listener changed its size.
     pub fn bounds(&self) -> ([f64; 3], [f64; 3]) {
         let s = self.step().map(f64::from);
         let l = self.left().map(f64::from);
@@ -1761,6 +1909,15 @@ impl Painting {
             f64::from(self.pos[1]) + 0.5 + v,
             f64::from(self.pos[2]) + 0.5 - s[2] * 0.46875 + l[2] * h,
         ];
+        let [w, height, _] = self.dims();
+        let vanilla = self.vanilla_dims();
+        if w != vanilla[0] || height != vanilla[1] {
+            let size = [f64::from(w), f64::from(height), f64::from(w)];
+            return (
+                std::array::from_fn(|i| c[i] - size[i] / 2.0),
+                std::array::from_fn(|i| c[i] + size[i] / 2.0),
+            );
+        }
         let along_x = s[0] != 0.0;
         let size = [
             if along_x {
@@ -1809,14 +1966,33 @@ pub struct Cushion {
     pub check_interval: u32,
     /// `Entity.getCustomName` (`CustomName`), copied onto the dropped cushion.
     pub custom_name: Option<horizon_core::nbt::Tag>,
+    /// What `entity_size` answered for its standing pose and vanilla size (`EntityEvent.Size`).
+    pub size_answer: Option<crate::pose::SizeAnswer>,
 }
 impl Cushion {
-    /// `Entity.makeBoundingBox`: x and z half a block out, y to y + 0.25.
+    /// Vanilla `[width, height, eye_height]`.
+    pub fn vanilla_dims(&self) -> [f32; 3] {
+        [1.0_f32, 0.25_f32, 0.25_f32 * 0.85_f32]
+    }
+    /// Effective `[width, height, eye_height]`, applying a holding `entity_size` answer.
+    pub fn dims(&self) -> [f32; 3] {
+        let vanilla = self.vanilla_dims();
+        self.size_answer
+            .and_then(|answer| answer.holds(mod_api::Pose::Standing, vanilla))
+            .unwrap_or(vanilla)
+    }
+    pub fn eye_height(&self) -> f64 {
+        f64::from(self.dims()[2])
+    }
+    /// `Entity.makeBoundingBox`: x and z half a block out, y to y + 0.25, or the
+    /// `entity_size` answer while it holds.
     pub fn bounds(&self) -> ([f64; 3], [f64; 3]) {
+        let [w, h, _] = self.dims();
+        let half = f64::from(w) / 2.0;
         let p = self.position;
         (
-            [p.x - 0.5, p.y, p.z - 0.5],
-            [p.x + 0.5, p.y + 0.25, p.z + 0.5],
+            [p.x - half, p.y, p.z - half],
+            [p.x + half, p.y + f64::from(h), p.z + half],
         )
     }
     /// The `DyeColor` name of the cushion.
@@ -1869,8 +2045,24 @@ pub struct ItemFrame {
     /// `Entity.getCustomName` (`CustomName`), copied onto the dropped frame.
     pub custom_name: Option<horizon_core::nbt::Tag>,
     pub random: EntityRandom,
+    /// What `entity_size` answered for its standing pose and vanilla size (`EntityEvent.Size`).
+    pub size_answer: Option<crate::pose::SizeAnswer>,
 }
 impl ItemFrame {
+    /// Vanilla `[width, height, eye_height]` (`EntityType.ITEM_FRAME`).
+    pub fn vanilla_dims(&self) -> [f32; 3] {
+        [0.5_f32, 0.5_f32, 0.0_f32]
+    }
+    /// Effective `[width, height, eye_height]`, applying a holding `entity_size` answer.
+    pub fn dims(&self) -> [f32; 3] {
+        let vanilla = self.vanilla_dims();
+        self.size_answer
+            .and_then(|answer| answer.holds(mod_api::Pose::Standing, vanilla))
+            .unwrap_or(vanilla)
+    }
+    pub fn eye_height(&self) -> f64 {
+        f64::from(self.dims()[2])
+    }
     /// `ItemFrame.setItem`: the adopted stack holds one item. The caller owns
     /// the old map association, sounds and neighbour updates.
     pub fn set_item(&mut self, item: Option<ItemStack>) {
@@ -1893,10 +2085,20 @@ impl ItemFrame {
             "minecraft:item_frame"
         }
     }
-    /// ItemFrame.createBoundingBox (without a framed map): (min, max).
+    /// ItemFrame.createBoundingBox (without a framed map): (min, max), or the
+    /// `entity_size` answer's box centered on the frame when a listener changed its size.
     pub fn bounds(&self) -> ([f64; 3], [f64; 3]) {
         let s = self.step().map(f64::from);
         let c: [f64; 3] = std::array::from_fn(|i| f64::from(self.pos[i]) + 0.5 - s[i] * 0.46875);
+        let [w, height, _] = self.dims();
+        let vanilla = self.vanilla_dims();
+        if w != vanilla[0] || height != vanilla[1] {
+            let size = [f64::from(w), f64::from(height), f64::from(w)];
+            return (
+                std::array::from_fn(|i| c[i] - size[i] / 2.0),
+                std::array::from_fn(|i| c[i] + size[i] / 2.0),
+            );
+        }
         let size: [f64; 3] = std::array::from_fn(|i| if s[i] != 0.0 { 0.0625 } else { 0.75 });
         (
             std::array::from_fn(|i| c[i] - size[i] / 2.0),
@@ -1952,6 +2154,9 @@ pub struct ArmorStand {
     pub yaw: f32,
     /// `yBodyRotO`: the body's yaw at the start of the tick.
     pub previous_yaw: f32,
+    /// `Entity.xRotO`: the pitch at the start of the tick, snapped with
+    /// `previous_yaw` so a previous rotation never mixes two poses.
+    pub previous_pitch: f32,
     /// Every `EquipmentSlot`, by ordinal: mainhand, offhand, feet, legs, chest,
     /// head, body, saddle. Vanilla's `canUseSlot` refuses body and saddle only
     /// for interaction; `setItemSlot` and the save keep them.
@@ -2006,6 +2211,11 @@ pub struct ArmorStand {
     pub first_tick: bool,
     /// `Entity.mainSupportingBlockPos` after the last move.
     pub support: horizon_world::ground_support::GroundState,
+    /// `LivingEntity.activeEffects`: effects a command or a save gave the
+    /// stand, saved as `active_effects` and counted down in its tick.
+    pub effects: Vec<crate::mobs::StoredEffect>,
+    /// Active effects saved with `show_particles` off.
+    pub hidden_effects: Vec<&'static str>,
     /// Its `AttributeMap` holds a `movement_speed` instance, which
     /// `AttributeMap.pack` saves. `LivingEntity.aiStep`'s `removeFrost` makes it
     /// (`getAttribute`) on the stand's first server tick, and a save that lists
@@ -2019,6 +2229,9 @@ pub struct ArmorStand {
     pub sync_dirty: bool,
     /// `NAME_TAG_DISTANCE` and `BELOW_NAME_DISTANCE` from server attribute updates.
     pub nameplate: crate::entities::nameplate::NameplateDistances,
+    /// What `entity_size` answered for its standing pose and vanilla size (`EntityEvent.Size`):
+    /// `dims`, `box_size` and `bounds` use it while it holds.
+    pub size_answer: Option<crate::pose::SizeAnswer>,
 }
 /// Everything the physics and environment phases of a stand's tick read: its own movement state,
 /// the gravity its fall reads (`get_gravity`: the `minecraft:gravity` attribute, or none under
@@ -2232,6 +2445,7 @@ impl ArmorStand {
     pub fn interpolate(&mut self, step: Option<(Vec3, f32)>) {
         self.previous = self.position;
         self.previous_yaw = self.yaw;
+        self.previous_pitch = self.pitch;
         if let Some((at, yaw)) = step {
             self.position = at;
             self.yaw += crate::camera::wrap_degrees(yaw - self.yaw);
@@ -2244,6 +2458,7 @@ impl ArmorStand {
         self.previous = at;
         self.yaw = yaw;
         self.previous_yaw = yaw;
+        self.previous_pitch = self.pitch;
     }
     pub fn new(id: u32, position: Vec3, yaw: f32) -> Self {
         Self {
@@ -2265,6 +2480,7 @@ impl ArmorStand {
             on_ground: false,
             yaw,
             previous_yaw: yaw,
+            previous_pitch: 0.0,
             equipment: Default::default(),
             small: false,
             show_arms: false,
@@ -2285,13 +2501,56 @@ impl ArmorStand {
             stuck: Vec3::ZERO,
             enchantment_equipment: Default::default(),
             live: Default::default(),
+            effects: Vec::new(),
+            hidden_effects: Vec::new(),
             first_tick: true,
             support: Default::default(),
             speed_instance: false,
             rest: None,
             sync_dirty: true,
             nameplate: Default::default(),
+            size_answer: None,
         }
+    }
+    /// `LivingEntity.addEffect` for a stand: the incoming instance updates
+    /// the active one by vanilla's comparison. (Mobs keep a weaker beaten
+    /// instance as a hidden chain; stands model no chain, so it is dropped.)
+    pub fn add_effect(
+        &mut self,
+        effect: &'static str,
+        incoming: crate::effects::EffectInstance,
+    ) -> bool {
+        let effect = horizon_client_core::potions::namespaced(effect);
+        let index = self.effects.iter().position(|e| e.id == effect);
+        let (active, changed) = if let Some(i) = index {
+            let stored = &self.effects[i];
+            let mut active = crate::effects::EffectInstance {
+                id: stored.id,
+                registry_index: stored.registry_index,
+                duration: stored.duration,
+                amplifier: stored.amplifier,
+                ambient: false,
+                visible: !self.hidden_effects.contains(&effect),
+                show_icon: stored.show_icon,
+                client_blend: (false, false),
+                hidden: None,
+            };
+            let changed = active.update(&incoming);
+            (active, changed)
+        } else {
+            (incoming.clone(), true)
+        };
+        let stored = crate::mobs::StoredEffect::from_instance(effect, &active);
+        if let Some(i) = index {
+            self.effects[i] = stored;
+        } else {
+            self.effects.push(stored);
+        }
+        self.hidden_effects.retain(|h| *h != effect);
+        if !active.visible {
+            self.hidden_effects.push(effect);
+        }
+        changed
     }
     /// The cells [`Self::on_pos_legacy`] answers one of, whatever `tall` says: the supporting
     /// block and the cell 0.2 below the feet in its column, or the cell the feet are in.
@@ -2501,6 +2760,35 @@ impl ArmorStand {
     pub fn can_be_seen_by_anyone(&self) -> bool {
         !self.invisible && !self.marker
     }
+    /// Vanilla `[width, height, eye_height]` (`ArmorStand.getDefaultDimensions` scaled by `scale`).
+    pub fn vanilla_dims(&self) -> [f32; 3] {
+        if self.marker {
+            return [0.0, 0.0, 0.0];
+        }
+        if self.small {
+            [
+                0.25_f32 * self.scale,
+                0.9875_f32 * self.scale,
+                0.9875_f32 * self.scale,
+            ]
+        } else {
+            [
+                0.5_f32 * self.scale,
+                1.975_f32 * self.scale,
+                1.7775_f32 * self.scale,
+            ]
+        }
+    }
+    /// Effective `[width, height, eye_height]`, applying a holding `entity_size` answer.
+    pub fn dims(&self) -> [f32; 3] {
+        let vanilla = self.vanilla_dims();
+        self.size_answer
+            .and_then(|answer| answer.holds(mod_api::Pose::Standing, vanilla))
+            .unwrap_or(vanilla)
+    }
+    pub fn eye_height(&self) -> f64 {
+        f64::from(self.dims()[2])
+    }
     /// EntityType.ARMOR_STAND dimensions (0.5 x 1.975F, half for small), times its scale
     /// (`LivingEntity.getDimensions`: `getDefaultDimensions(pose).scale(getScale())`); a
     /// marker's are empty (`ArmorStand.MARKER_DIMENSIONS`), its box a point.
@@ -2509,6 +2797,16 @@ impl ArmorStand {
     }
     /// [`ArmorStand::bounds`] with the stand at `p` (`makeBoundingBox(p)`).
     pub fn bounds_at(&self, p: Vec3) -> Aabb {
+        if let Some([width, height, _]) = self
+            .size_answer
+            .and_then(|answer| answer.holds(mod_api::Pose::Standing, self.vanilla_dims()))
+        {
+            let w = f64::from(width) / 2.0;
+            return Aabb::new(
+                Vec3::new(p.x - w, p.y, p.z - w),
+                Vec3::new(p.x + w, p.y + f64::from(height), p.z + w),
+            );
+        }
         if self.marker {
             return Aabb::new(p, p);
         }
@@ -2524,11 +2822,8 @@ impl ArmorStand {
     /// `getBbWidth` and `getBbHeight`: none for a marker, half for a small stand, times its
     /// `minecraft:scale` as `bounds` (a server's scaled stand draws, culls and tags at that size).
     pub fn box_size(&self) -> (f32, f32) {
-        if self.marker {
-            return (0.0, 0.0);
-        }
-        let s = if self.small { 0.5 } else { 1.0 } * self.scale;
-        (0.5 * s, 1.975 * s)
+        let [w, h, _] = self.dims();
+        (w, h)
     }
     /// Leather boots on its feet: it walks on powder snow (`PowderSnowBlock.canEntityWalkOnPowderSnow`).
     fn feet_are_leather_boots(&self) -> bool {
@@ -3017,6 +3312,7 @@ mod fire_environment_tests {
             needs_sync: false,
             stuck: Vec3::ZERO,
             was_touching_water: false,
+            size_answer: None,
         };
         let mut protected = make("minecraft:oak_planks");
         let mut heard = Vec::new();
@@ -3237,6 +3533,7 @@ mod destroyed_bundle_environment_tests {
             needs_sync: false,
             stuck: Vec3::ZERO,
             was_touching_water: false,
+            size_answer: None,
         };
         // 5 health against 4 a tick: the first tick leaves 1 and nothing out.
         let first = bundle.environment_tick(&world, facts, assets.registry, &can_hurt, false);
@@ -3348,6 +3645,7 @@ mod merge_tests {
             needs_sync: false,
             stuck: Vec3::ZERO,
             was_touching_water: false,
+            size_answer: None,
         }
     }
     fn max_stack(stack: &ItemStack) -> u32 {
@@ -3732,6 +4030,7 @@ mod world_border_tests {
                 air: 300,
                 following: None,
                 fire_ticks: 0,
+                size_answer: None,
             };
             orb.tick(
                 &world,
@@ -3944,6 +4243,66 @@ mod honey_slide_tests {
         assert_eq!(first.random.state(), before, "no splash on the first tick");
     }
 
+    /// `bounds`' ordered fast path must agree with `Aabb::new`'s Java
+    /// min/max bit for bit, signed zeros, infinities and NaNs included.
+    #[test]
+    fn bounds_match_aabb_new_bit_for_bit() {
+        let bits = |b: Aabb| {
+            let (lo, hi) = (b.min_position(), b.max_position());
+            [
+                lo.x.to_bits(),
+                lo.y.to_bits(),
+                lo.z.to_bits(),
+                hi.x.to_bits(),
+                hi.y.to_bits(),
+                hi.z.to_bits(),
+            ]
+        };
+        for position in [
+            Vec3::new(0.5, 64.0, -0.5),
+            Vec3::new(0.125, -0.0, -0.125),
+            Vec3::new(-0.125, 0.0, 0.125),
+            Vec3::new(f64::INFINITY, 1.0, f64::NEG_INFINITY),
+            Vec3::new(f64::NAN, 1.0, 2.0),
+            Vec3::new(1.0, f64::NAN, 2.0),
+            Vec3::new(1.0, 2.0, f64::NAN),
+            Vec3::new(1e300, -1e300, 0.0),
+        ] {
+            let mut item = falling_item(0.5, 64.0, 0.5, 0.0, 0.0, 0.0);
+            item.position = position;
+            let expected = Aabb::new(
+                Vec3::new(position.x - 0.125, position.y, position.z - 0.125),
+                Vec3::new(position.x + 0.125, position.y + 0.25, position.z + 0.125),
+            );
+            assert_eq!(bits(item.bounds()), bits(expected), "{position:?}");
+        }
+        // Effective sizes from an `entity_size` answer: ordered ones take
+        // the fast path, the rest keep `Aabb::new`'s min/max (a negative
+        // width swaps the corners under `new`).
+        for size in [
+            [0.5, 1.0, 0.2125],
+            [0.0, 0.0, 0.2125],
+            [-1.0, 0.25, 0.2125],
+            [0.25, -0.5, 0.2125],
+            [f32::NAN, 0.25, 0.2125],
+            [0.25, f32::INFINITY, 0.2125],
+        ] {
+            let mut item = falling_item(0.5, 64.0, -0.5, 0.0, 0.0, 0.0);
+            item.size_answer = Some(crate::pose::SizeAnswer {
+                pose: mod_api::Pose::Standing,
+                vanilla: item.vanilla_dims(),
+                size: Some(size),
+            });
+            let (h, fh) = (f64::from(size[0]) / 2.0, f64::from(size[1]));
+            let position = item.position;
+            let expected = Aabb::new(
+                Vec3::new(position.x - h, position.y, position.z - h),
+                Vec3::new(position.x + h, position.y + fh, position.z + h),
+            );
+            assert_eq!(bits(item.bounds()), bits(expected), "{size:?}");
+        }
+    }
+
     pub(super) fn falling_item(x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64) -> ItemEntity {
         let at = Vec3::new(x, y, z);
         ItemEntity {
@@ -3979,6 +4338,7 @@ mod honey_slide_tests {
             needs_sync: false,
             stuck: Vec3::ZERO,
             was_touching_water: false,
+            size_answer: None,
         }
     }
 
@@ -4238,6 +4598,7 @@ mod slime_bounce_tests {
             needs_sync: false,
             stuck: Vec3::ZERO,
             was_touching_water: false,
+            size_answer: None,
         }
     }
 
@@ -5286,6 +5647,7 @@ mod item_destroyed_tests {
             needs_sync: false,
             stuck: Vec3::ZERO,
             was_touching_water: false,
+            size_answer: None,
         }
     }
 
@@ -5402,6 +5764,7 @@ mod render_light_tests {
             air: 300,
             following: None,
             fire_ticks: 0,
+            size_answer: None,
         }
     }
 
@@ -5433,7 +5796,8 @@ mod render_light_tests {
     fn an_orb_is_lit_from_the_block_its_eye_is_in() {
         assert_eq!(orb(64.6).light_probe_y().floor(), 65.0);
         assert_eq!(orb(64.6).position.y.floor(), 64.0);
-        assert!((orb(64.0).light_probe_y() - 64.425).abs() < 1e-9);
+        // EntityDimensions stores the eye height as a float, widened by getEyeY.
+        assert_eq!(orb(64.0).light_probe_y(), 64.0 + f64::from(0.425_f32));
     }
 
     /// `ExperienceOrbRenderer.submit`'s quad: a block tall about the orb's
@@ -5494,6 +5858,7 @@ mod dropped_item_light_tests {
             needs_sync: false,
             stuck: Vec3::ZERO,
             was_touching_water: false,
+            size_answer: None,
         }
     }
 
@@ -5675,6 +6040,11 @@ impl crate::join_seq::Joined for ItemEntity {
         self.join = join;
         self.enter_section();
     }
+    /// Dropped items are found by box through their list's cell grid (`join_seq/grid.rs`): a blast's drops can
+    /// number in the tens of thousands.
+    fn grid_point(&self) -> Option<[f64; 3]> {
+        Some([self.position.x, self.position.y, self.position.z])
+    }
 }
 horizon_mod_runtime::impl_attachment_lifetime!(
     ItemEntity,
@@ -5734,6 +6104,7 @@ mod orb_lava_tests {
             air: 300,
             following: None,
             fire_ticks: 0,
+            size_answer: None,
         }
     }
 
@@ -6140,7 +6511,7 @@ mod orb_lava_tests {
                     None,
                     fluids,
                     crate::test_resources::server_loop_context(),
-                    &mut |_, _| {},
+                    Some(&mut |_, _| {}),
                     &[],
                     &mut |_, damage| {
                         asked.push(damage.to_string());
@@ -6174,7 +6545,7 @@ mod orb_lava_tests {
                     None,
                     fluids,
                     crate::test_resources::server_loop_context(),
-                    &mut |_, _| sounds += 1,
+                    Some(&mut |_, _| sounds += 1),
                     &[],
                     &mut |_, damage| {
                         assert_eq!(damage, "minecraft:lava");
@@ -6468,22 +6839,38 @@ mod orb_lava_tests {
     }
 }
 
-/// `Entity.checkInsideBlocks` and `collidedWithFluid`: fluid AABB contacts
-/// along Entity.move's axis-ordered path, each block visited once.
+/// Lava fluid has a height; a cauldron uses its filled collision shape.
+enum OrbLava {
+    Fluid(f64),
+    Cauldron,
+}
+
+/// `Entity.checkInsideBlocks`: count each lava contact once along the
+/// axis-ordered move and report whether a cauldron queued ignition.
 fn orb_lava_contacts(
+    dims: crate::pose::Dimensions,
     from: Vec3,
     to: Vec3,
     wanted: Vec3,
-    mut lava_height: impl FnMut(BlockPos) -> Option<f64>,
-) -> usize {
-    orb_inside_blocks(from, to, wanted, |p, start, end, _| {
-        let Some(height) = lava_height(p) else {
-            return false;
+    mut lava: impl FnMut(BlockPos) -> Option<OrbLava>,
+) -> (usize, bool) {
+    let mut cauldron = false;
+    let hits = orb_inside_blocks(dims, from, to, wanted, |p, start, end, _| {
+        let height = match lava(p) {
+            None => return false,
+            Some(OrbLava::Cauldron) => {
+                let inside = touches_lava_cauldron(p, dims.bounds(start), end.subtract(start));
+                cauldron |= inside;
+                return inside;
+            }
+            Some(OrbLava::Fluid(height)) => height,
         };
         let min = Vec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z));
         let fluid = Aabb::new(min, min.add_vector(Vec3::new(1.0, height, 1.0)));
-        ExperienceOrb::box_at(start).collided_along_vector(end.subtract(start), &[fluid])
-    })
+        dims.bounds(start)
+            .collided_along_vector(end.subtract(start), &[fluid])
+    });
+    (hits, cauldron)
 }
 
 /// `Entity.checkInsideBlocks` over an orb's move as vanilla walks it: the blocks the box
@@ -6495,6 +6882,7 @@ fn orb_lava_contacts(
 /// more. Returns the count. The lava contact and the bubble-column push both walk it, so they
 /// reach the same blocks.
 fn orb_inside_blocks(
+    dims: crate::pose::Dimensions,
     from: Vec3,
     to: Vec3,
     wanted: Vec3,
@@ -6507,7 +6895,9 @@ fn orb_inside_blocks(
     let mut segment = |start: Vec3, end: Vec3, budget: i32| {
         let mut iterations = 0;
         let epsilon = f64::from(1.0e-5_f32);
-        let target = ExperienceOrb::box_at(end).deflate(Vec3::new(epsilon, epsilon, epsilon));
+        let target = dims
+            .bounds(end)
+            .deflate(Vec3::new(epsilon, epsilon, epsilon));
         // Mth.square(0.9999900000002526): a long leg makes every block it crosses precise.
         let far = 0.999_990_000_000_252_6_f64;
         let moved_far = start.distance_squared(end) > far * far;
@@ -6565,10 +6955,15 @@ fn orb_inside_blocks(
 mod orb_lava_shape_tests {
     use super::*;
 
+    fn orb_dims() -> crate::pose::Dimensions {
+        crate::pose::Dimensions::from_array([0.5, 0.5, 0.425])
+    }
+
     fn contacts(from: Vec3, to: Vec3) -> usize {
-        orb_lava_contacts(from, to, to.subtract(from), |p| {
-            (p == BlockPos::new(0, 0, 0)).then_some(f64::from(8.0_f32 / 9.0))
+        orb_lava_contacts(orb_dims(), from, to, to.subtract(from), |p| {
+            (p == BlockPos::new(0, 0, 0)).then_some(OrbLava::Fluid(f64::from(8.0_f32 / 9.0)))
         })
+        .0
     }
 
     #[test]
@@ -6585,15 +6980,222 @@ mod orb_lava_shape_tests {
     }
 
     #[test]
+    fn a_swept_cauldron_is_one_hit_even_across_two_legs() {
+        let start = Vec3::new(-1.0, 0.5, 0.5);
+        let end = Vec3::new(0.5, 0.5, 1.5);
+        let contacts = orb_lava_contacts(orb_dims(), start, end, end.subtract(start), |p| {
+            (p == BlockPos::new(0, 0, 0)).then_some(OrbLava::Cauldron)
+        });
+        assert_eq!(contacts, (1, true));
+    }
+
+    #[test]
     fn axis_segments_do_not_damage_twice_for_the_same_lava_cell() {
         let from = Vec3::new(0.1, 0.1, 0.1);
         let to = Vec3::new(0.7, 0.2, 0.7);
         assert_eq!(contacts(from, to), 1);
         assert_eq!(
-            orb_lava_contacts(from, to, Vec3::new(0.1, 0.1, 0.9), |p| {
-                (p == BlockPos::new(0, 0, 0)).then_some(1.0)
+            orb_lava_contacts(orb_dims(), from, to, Vec3::new(0.1, 0.1, 0.9), |p| {
+                (p == BlockPos::new(0, 0, 0)).then_some(OrbLava::Fluid(1.0))
             }),
-            1
+            (1, false)
         );
+    }
+
+    #[test]
+    fn an_eye_height_override_keeps_a_painting_clear_of_its_support() {
+        let mut painting = Painting {
+            attachment_lifetime: Default::default(),
+            join: Default::default(),
+            id: 1,
+            pos: [0; 3],
+            facing: 0,
+            variant: "minecraft:kebab".into(),
+            width: 1,
+            height: 1,
+            check_interval: 0,
+            size_answer: None,
+        };
+        painting.size_answer = Some(crate::pose::SizeAnswer {
+            pose: mod_api::Pose::Standing,
+            vanilla: painting.vanilla_dims(),
+            size: Some([0.5, 0.5, 0.125]),
+        });
+        assert_eq!(painting.eye_height(), 0.125);
+        assert_eq!(painting.bounds(), ([0.0; 3], [1.0, 1.0, 0.0625]));
+    }
+
+    #[test]
+    fn entity_size_answer_resizes_non_mob_entities_and_reverts_when_vanilla_changes() {
+        use crate::pose::SizeAnswer;
+        use crate::projectiles::{Projectile, ProjectileKind};
+
+        let doubled = |vanilla: [f32; 3]| {
+            Some(SizeAnswer {
+                pose: mod_api::Pose::Standing,
+                vanilla,
+                size: Some([vanilla[0] * 2.0, vanilla[1] * 2.0, vanilla[2]]),
+            })
+        };
+
+        let mut item = ItemEntity {
+            attachment_lifetime: Default::default(),
+            rotation: [0.0, 0.0],
+            join: Default::default(),
+            section_order: 0,
+            health: 5,
+            fire_ticks: 0,
+            id: 1,
+            stack: ItemStack::new("minecraft:stone", 1),
+            thrower: None,
+            target: None,
+            position: Vec3::ZERO,
+            previous: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            on_ground: true,
+            fall_distance: 0.0,
+            age: 0,
+            pickup_delay: 0,
+            bob_offset: 0.0,
+            ticks: 0,
+            needs_sync: false,
+            stuck: Vec3::ZERO,
+            was_touching_water: false,
+            no_gravity: false,
+            vertical_collision: false,
+            horizontal_collision: false,
+            random: EntityRandom::own(crate::random_source::entity()),
+            size_answer: None,
+        };
+        let item_v = item.vanilla_dims();
+        item.size_answer = doubled(item_v);
+        assert!((item.bounds().size().x - f64::from(item_v[0] * 2.0)).abs() < 1e-6);
+
+        let mut orb = ExperienceOrb {
+            attachment_lifetime: Default::default(),
+            rotation: [0.0, 0.0],
+            join: Default::default(),
+            section_order: 0,
+            id: 2,
+            position: Vec3::ZERO,
+            previous: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            value: 1,
+            age: 0,
+            on_ground: true,
+            count: 1,
+            ticks: 0,
+            health: 5,
+            air: 300,
+            no_gravity: false,
+            following: None,
+            fire_ticks: 0,
+            fall_distance: 0.0,
+            size_answer: None,
+        };
+        let orb_v = orb.vanilla_dims();
+        orb.size_answer = doubled(orb_v);
+        assert!((orb.bounds().size().x - f64::from(orb_v[0] * 2.0)).abs() < 1e-6);
+
+        let mut proj = Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None);
+        let proj_v = proj.vanilla_dims();
+        proj.size_answer = doubled(proj_v);
+        assert!((proj.bounds().size().x - f64::from(proj_v[0] * 2.0)).abs() < 1e-6);
+
+        // Armor stand reverts to new vanilla size when `small` changes.
+        let mut stand = ArmorStand::new(3, Vec3::ZERO, 0.0);
+        let stand_v = stand.vanilla_dims();
+        stand.size_answer = doubled(stand_v);
+        assert!((stand.bounds().size().y - f64::from(stand_v[1] * 2.0)).abs() < 1e-6);
+        stand.small = true;
+        let small_v = stand.vanilla_dims();
+        assert!((stand.bounds().size().y - f64::from(small_v[1])).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod lava_cauldron_probe_tests {
+    use super::*;
+    use horizon_core::nbt::{Compound, JavaString, Tag};
+
+    fn probe_registry() -> horizon_world::registry::BlockRegistry {
+        let state = |name: &str| {
+            let mut map = Compound::new();
+            map.insert(JavaString::from("id"), Tag::String(name.into()));
+            Tag::Compound(map)
+        };
+        horizon_world::registry::BlockRegistry::from_nbt(&Tag::compound([
+            ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+            (
+                "states",
+                Tag::List(
+                    [
+                        state("minecraft:air"),
+                        state("minecraft:stone"),
+                        state("minecraft:lava_cauldron"),
+                    ]
+                    .into(),
+                ),
+            ),
+            (
+                "defaults",
+                Tag::compound([
+                    ("minecraft:air", Tag::Int(0)),
+                    ("minecraft:stone", Tag::Int(1)),
+                    ("minecraft:lava_cauldron", Tag::Int(2)),
+                ]),
+            ),
+        ]))
+        .unwrap()
+    }
+
+    fn probe_world(registry: &horizon_world::registry::BlockRegistry) -> World {
+        let mut world = World::new(registry.default_state("minecraft:air").unwrap(), 3);
+        world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)),
+        );
+        world
+            .set(
+                0,
+                64,
+                0,
+                registry.default_state("minecraft:lava_cauldron").unwrap(),
+            )
+            .unwrap();
+        world
+    }
+
+    fn entity_box(center_x: f64, feet_y: f64, center_z: f64, w: f64, h: f64) -> Aabb {
+        Aabb::new(
+            Vec3::new(center_x - w / 2.0, feet_y, center_z - w / 2.0),
+            Vec3::new(center_x + w / 2.0, feet_y + h, center_z + w / 2.0),
+        )
+    }
+
+    #[test]
+    fn probe_chicken_positions() {
+        let registry = probe_registry();
+        let world = probe_world(&registry);
+        let chicken = |cx: f64, fy: f64, cz: f64| entity_box(cx, fy, cz, 0.3, 0.7);
+        let cases = [
+            ("golem inside", entity_box(0.5, 64.0, 0.5, 1.4, 2.7), 1),
+            ("chicken inside", chicken(0.5, 64.25, 0.5), 1),
+            ("chicken at bottom", chicken(0.5, 64.0, 0.5), 1),
+            ("chicken on top", chicken(0.5, 65.0, 0.5), 0),
+            ("chicken above", chicken(0.5, 65.5, 0.5), 0),
+            ("touching east", chicken(1.15, 64.0, 0.5), 0),
+            ("overlapping east", chicken(1.14, 64.0, 0.5), 1),
+            ("outside east", chicken(1.20, 64.0, 0.5), 0),
+            ("touching west", chicken(-0.15, 64.0, 0.5), 0),
+            ("item inside", entity_box(0.5, 64.5, 0.5, 0.25, 0.25), 1),
+        ];
+        for (name, bounds, expected) in cases {
+            assert_eq!(
+                lava_cauldron_contacts(&world, &registry, bounds),
+                expected,
+                "{name}"
+            );
+        }
     }
 }

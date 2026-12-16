@@ -76,3 +76,16 @@ horizon-client game::region_teleport_tests::a_rider_whose_vehicle_never_arrives_
 horizon-client game::regions::tests::a_map_made_in_a_region_whose_tick_failed_survives_the_watchdog lib daily resources
 horizon-client game::regions::tests::a_map_made_in_a_hung_region_survives_the_watchdog lib daily resources
 horizon-client game::regions::tests::a_spent_regions_waiting_pearl_goes_back_to_the_server lib daily resources
+horizon-client game::regions::tests::a_worker_region_frees_beds_after_leave_and_morning_wake lib daily resources
+horizon-client game::regions::tests::a_disconnected_last_sleeper_and_stop_region_free_occupied_beds_before_saving lib daily resources
+horizon-client game::regions::tests::region_split_merge_and_take_back_preserve_player_beds_with_their_chunk lib daily resources
+horizon-client game::regions::tests::stop_regions_adopts_born_drains_transfers_and_takes_returned_raids lib daily resources
+horizon-client game::regions::tests::persist_unknown_unsaved_and_spent_entity_families lib daily resources
+horizon-client game::regions::tests::fight_move_preserves_pending_gateways lib daily resources
+horizon-client game::regions::tests::nether_worker_respawn_without_bed_hands_off_to_overworld_and_routes_trip lib daily resources
+horizon-client game::regions::tests::night_skip_across_worker_regions_advances_one_morning_and_reaches_overworld_only lib daily resources
+horizon-client game::regions::tests::cross_region_teleport_dismounts_vehicle_discards_hook_and_closes_menu lib daily resources
+horizon-client game::regions::tests::carve_into_skips_sections_taken_by_another_region_and_requests_merge lib daily resources
+horizon-client game::regions::tests::console_ban_ip_reaches_away_worker_players lib daily resources
+horizon-client game::regions::tests::guest_combat_survives_region_handoff_split_merge_and_clears_on_spare_give lib daily resources
+horizon-client game::regions::tests::take_region_back_reregisters_tick_and_sculk_while_preserving_live_state lib daily resources

@@ -20,10 +20,32 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Content files per mod, bytes per file and bytes per mod.
-pub const MAX_FILES: usize = 65_536;
+/// Content files per mod, bytes per file and bytes per mod. A big decoration mod carries
+/// more than 65,536 files (about 87,000 in about 200 MiB), so the file count is
+/// 2^18 and the bytes stay what bounds a mod. `MAX_FILE`/`MAX_TOTAL` remain the
+/// primary byte-size guards; `HORIZON_MAX_CONTENT_FILES` overrides [`MAX_FILES`]
+/// when set to a positive integer.
+pub const MAX_FILES: usize = 1 << 18;
+/// Environment override for the content-file cap. Parsed as a positive integer.
+/// Invalid or zero values fall back to [`MAX_FILES`].
+pub const MAX_FILES_ENV: &str = "HORIZON_MAX_CONTENT_FILES";
 pub const MAX_FILE: u64 = 16 << 20;
 pub const MAX_TOTAL: u64 = 512 << 20;
+
+/// Returns the active content-file cap.
+///
+/// Default is [`MAX_FILES`]. `HORIZON_MAX_CONTENT_FILES` overrides it when set to a
+/// positive integer; invalid values fall back to the default.
+pub fn max_files() -> usize {
+    parse_max_files(std::env::var(MAX_FILES_ENV).ok().as_deref())
+}
+
+fn parse_max_files(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(MAX_FILES)
+}
 
 /// Why the game would refuse a content file for what it is, not where it lies
 /// ([`check_path`]): an executable, by its extension or its first bytes (a `#!`
@@ -163,6 +185,124 @@ pub struct BlockProperties {
     /// block broken by use; unset or `true`, it is drawn. Only the overlay: the break and the
     /// destroy-progress packets are vanilla's.
     pub destroy_overlay: Option<bool>,
+    /// Vanilla's `NoteBlockInstrument` constant name, or the template's when unset.
+    #[serde(default, deserialize_with = "deserialize_note_instrument")]
+    pub instrument: Option<NoteInstrument>,
+    /// Whether lava can ignite this block (`BlockBehaviour.Properties.ignitedByLava`); unset
+    /// inherits the template.
+    pub ignited_by_lava: Option<bool>,
+    /// Whether this block can be replaced by placement and features
+    /// (`BlockBehaviour.Properties.replaceable`); unset inherits the template.
+    pub replaceable: Option<bool>,
+    /// `true`: hide faces against another state of the same block (`same_block`); `false`:
+    /// disable same-block face skipping (`never`); unset inherits the template's render rule.
+    pub skip_same_block_faces: Option<bool>,
+}
+
+/// Vanilla's `NoteBlockInstrument`, by its constant's name.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum NoteInstrument {
+    Harp,
+    Basedrum,
+    Snare,
+    Hat,
+    Bass,
+    Flute,
+    Bell,
+    Guitar,
+    Chime,
+    Xylophone,
+    IronXylophone,
+    CowBell,
+    Didgeridoo,
+    Bit,
+    Banjo,
+    Pling,
+    Trumpet,
+    TrumpetExposed,
+    TrumpetOxidized,
+    TrumpetWeathered,
+    Zombie,
+    Skeleton,
+    Creeper,
+    Dragon,
+    WitherSkeleton,
+    Piglin,
+    CustomHead,
+}
+
+impl NoteInstrument {
+    /// Every vanilla instrument, in `NoteBlockInstrument` declaration order.
+    pub const ALL: [Self; 27] = [
+        Self::Harp,
+        Self::Basedrum,
+        Self::Snare,
+        Self::Hat,
+        Self::Bass,
+        Self::Flute,
+        Self::Bell,
+        Self::Guitar,
+        Self::Chime,
+        Self::Xylophone,
+        Self::IronXylophone,
+        Self::CowBell,
+        Self::Didgeridoo,
+        Self::Bit,
+        Self::Banjo,
+        Self::Pling,
+        Self::Trumpet,
+        Self::TrumpetExposed,
+        Self::TrumpetOxidized,
+        Self::TrumpetWeathered,
+        Self::Zombie,
+        Self::Skeleton,
+        Self::Creeper,
+        Self::Dragon,
+        Self::WitherSkeleton,
+        Self::Piglin,
+        Self::CustomHead,
+    ];
+
+    /// The constant's name, as `block-behaviours.json` writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Harp => "HARP",
+            Self::Basedrum => "BASEDRUM",
+            Self::Snare => "SNARE",
+            Self::Hat => "HAT",
+            Self::Bass => "BASS",
+            Self::Flute => "FLUTE",
+            Self::Bell => "BELL",
+            Self::Guitar => "GUITAR",
+            Self::Chime => "CHIME",
+            Self::Xylophone => "XYLOPHONE",
+            Self::IronXylophone => "IRON_XYLOPHONE",
+            Self::CowBell => "COW_BELL",
+            Self::Didgeridoo => "DIDGERIDOO",
+            Self::Bit => "BIT",
+            Self::Banjo => "BANJO",
+            Self::Pling => "PLING",
+            Self::Trumpet => "TRUMPET",
+            Self::TrumpetExposed => "TRUMPET_EXPOSED",
+            Self::TrumpetOxidized => "TRUMPET_OXIDIZED",
+            Self::TrumpetWeathered => "TRUMPET_WEATHERED",
+            Self::Zombie => "ZOMBIE",
+            Self::Skeleton => "SKELETON",
+            Self::Creeper => "CREEPER",
+            Self::Dragon => "DRAGON",
+            Self::WitherSkeleton => "WITHER_SKELETON",
+            Self::Piglin => "PIGLIN",
+            Self::CustomHead => "CUSTOM_HEAD",
+        }
+    }
+}
+
+fn deserialize_note_instrument<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<NoteInstrument>, D::Error> {
+    Option::<NoteInstrument>::deserialize(deserializer)
+        .map_err(|e| serde::de::Error::custom(format!("instrument: {e}")))
 }
 
 /// Vanilla's `PushReaction`, by its constant's name.
@@ -475,6 +615,22 @@ fn state_name(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
+/// Vanilla's default suspicious stew effect duration in ticks (`SuspiciousStewEffects.DEFAULT_DURATION`).
+pub const DEFAULT_SUSPICIOUS_STEW_DURATION: i32 = 160;
+
+fn default_stew_duration() -> i32 {
+    DEFAULT_SUSPICIOUS_STEW_DURATION
+}
+
+/// One effect entry in a block's `suspicious_stew_effects` (`SuspiciousStewEffects.Entry`).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SuspiciousStewEffect {
+    pub id: String,
+    #[serde(default = "default_stew_duration")]
+    pub duration: i32,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BlockFile {
@@ -512,6 +668,8 @@ struct BlockFile {
     base_block: Option<String>,
     #[serde(default)]
     scaffolding_collision: bool,
+    #[serde(default)]
+    suspicious_stew_effects: Vec<SuspiciousStewEffect>,
     #[serde(default = "yes")]
     item: bool,
     #[serde(default = "yes")]
@@ -611,6 +769,8 @@ pub struct Block {
     /// Whether this block uses scaffolding-style collision (stand on top, climb up, descend
     /// through like vanilla scaffolding).
     pub scaffolding_collision: bool,
+    /// Suspicious stew effects supplied by this block (`SuspiciousEffectHolder`), in list order.
+    pub suspicious_stew_effects: Vec<SuspiciousStewEffect>,
 }
 
 /// The paired blocks and vertical direction of a content growing plant.
@@ -958,6 +1118,9 @@ pub struct MenuType {
     /// slots a player takes from but never puts into, each below `slots`.
     #[serde(default)]
     pub results: Vec<u16>,
+    /// machine feed slots, each below `slots`, unique, and not a result or crafting slot.
+    #[serde(default)]
+    pub inputs: Vec<u16>,
     /// a crafting grid over some of the slots, which crafts as vanilla's
     /// crafting table does (`CraftingMenu`).
     #[serde(default)]
@@ -1157,8 +1320,9 @@ impl Content {
             total += size;
             files.push(name);
         }
-        if files.len() > MAX_FILES {
-            return Err(format!("more than {MAX_FILES} content files"));
+        let max_files = max_files();
+        if files.len() > max_files {
+            return Err(format!("more than {max_files} content files"));
         }
         if total > MAX_TOTAL {
             return Err(format!("content is over {} MiB", MAX_TOTAL >> 20));
@@ -1461,6 +1625,7 @@ impl Content {
                 sign_text_glow: file.sign_text_glow,
                 base_block: file.base_block,
                 scaffolding_collision: file.scaffolding_collision,
+                suspicious_stew_effects: file.suspicious_stew_effects,
             };
             check_block(&block).map_err(|e| format!("{name}: {e}"))?;
             if block.item {
@@ -1705,6 +1870,21 @@ impl Content {
                     return Err(format!("{name}: result {r} is listed twice"));
                 }
             }
+            let mut seen_inputs = BTreeSet::new();
+            for &i in &file.inputs {
+                if i >= file.slots {
+                    return Err(format!(
+                        "{name}: input {i} is past the last slot, {}",
+                        file.slots - 1
+                    ));
+                }
+                if !seen_inputs.insert(i) {
+                    return Err(format!("{name}: input {i} is listed twice"));
+                }
+                if seen.contains(&i) {
+                    return Err(format!("{name}: input {i} is also a result"));
+                }
+            }
             if let Some(c) = file.crafting {
                 let end = u32::from(c.grid) + u32::from(c.size) * u32::from(c.size);
                 if !matches!(c.size, 2 | 3) {
@@ -1727,6 +1907,13 @@ impl Content {
                     return Err(format!(
                         "{name}: results lists a crafting slot (the result is take-only already)"
                     ));
+                }
+                if file
+                    .inputs
+                    .iter()
+                    .any(|&i| i == c.result || (u32::from(c.grid)..end).contains(&u32::from(i)))
+                {
+                    return Err(format!("{name}: inputs lists a crafting slot"));
                 }
             }
             if let Some(l) = file.links {
@@ -1752,9 +1939,10 @@ impl Content {
             self.menu_types.push(MenuType { id: menu, ..file });
         }
         // After every menu, so a block may name one declared in a later file.
+        let menu_ids: BTreeSet<&str> = self.menu_types.iter().map(|m| m.id.as_str()).collect();
         for block in &self.blocks {
             if let Some(menu) = &block.menu
-                && !self.menu_types.iter().any(|m| &m.id == menu)
+                && !menu_ids.contains(menu.as_str())
             {
                 return Err(format!(
                     "{}: menu {menu:?} is not one of this mod's menu/ declarations",
@@ -1998,6 +2186,25 @@ fn check_block(file: &Block) -> Result<(), String> {
     if file.sign_text_glow.is_some() && !sign {
         return Err("sign_text_glow needs a vanilla sign template".into());
     }
+    for effect in &file.suspicious_stew_effects {
+        if effect.duration <= 0 {
+            return Err(format!(
+                "suspicious_stew_effects duration for {:?} must be positive",
+                effect.id
+            ));
+        }
+        let qualified = if effect.id.contains(':') {
+            std::borrow::Cow::Borrowed(effect.id.as_str())
+        } else {
+            std::borrow::Cow::Owned(format!("minecraft:{}", effect.id))
+        };
+        if !namespaced_id(&qualified) {
+            return Err(format!(
+                "suspicious_stew_effects id {:?} is a mob effect id, namespace:path",
+                effect.id
+            ));
+        }
+    }
     for (key, sound) in [
         ("open_sound", &file.open_sound),
         ("close_sound", &file.close_sound),
@@ -2120,6 +2327,11 @@ fn check_growing_plant_pairs(blocks: &[&Block], namespaces: &[String]) -> Result
 /// A wall form is owned by exactly one block item in the same mod. A wall form
 /// cannot itself be a primary form, so chains and cycles are invalid.
 fn check_wall_pairs(blocks: &[&Block]) -> Result<(), String> {
+    // First block of each id, as `iter().find` would return it.
+    let mut by_id: BTreeMap<&str, &Block> = BTreeMap::new();
+    for block in blocks {
+        by_id.entry(block.id.as_str()).or_insert(*block);
+    }
     let mut paired = BTreeMap::new();
     for primary in blocks {
         let Some(wall) = &primary.wall_block else {
@@ -2129,7 +2341,7 @@ fn check_wall_pairs(blocks: &[&Block]) -> Result<(), String> {
         if id == wall {
             return Err(format!("{id}: wall_block must be a distinct block"));
         }
-        let Some(block) = blocks.iter().find(|b| b.id == *wall) else {
+        let Some(block) = by_id.get(wall.as_str()).copied() else {
             return Err(format!(
                 "{id}: wall_block {wall} is not one of this mod's blocks"
             ));
@@ -2207,13 +2419,19 @@ fn open_zip(path: &Path) -> Result<zip::ZipArchive<std::fs::File>, String> {
 /// are not followed: a mod folder holds its own files.
 pub(crate) fn folder_files(root: &Path) -> Result<Vec<(String, u64)>, String> {
     let mut out = Vec::new();
+    let max_files = max_files();
     for top in ["assets", "data"] {
-        walk(root, &root.join(top), &mut out)?;
+        walk(root, &root.join(top), &mut out, max_files)?;
     }
     Ok(out)
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, u64)>) -> Result<(), String> {
+fn walk(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, u64)>,
+    max_files: usize,
+) -> Result<(), String> {
     match std::fs::symlink_metadata(dir) {
         Ok(m) if !m.is_dir() => {
             return Err(format!(
@@ -2230,7 +2448,7 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, u64)>) -> Result<(), Str
         let path = entry.map_err(|e| e.to_string())?.path();
         let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
         if meta.is_dir() {
-            walk(root, &path, out)?;
+            walk(root, &path, out, max_files)?;
         } else if meta.is_file() {
             let rel = path.strip_prefix(root).map_err(|e| e.to_string())?;
             let parts: Option<Vec<&str>> = rel.iter().map(|p| p.to_str()).collect();
@@ -2242,8 +2460,8 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, u64)>) -> Result<(), Str
                 path.display()
             ));
         }
-        if out.len() > MAX_FILES {
-            return Err(format!("more than {MAX_FILES} content files"));
+        if out.len() > max_files {
+            return Err(format!("more than {max_files} content files"));
         }
     }
     Ok(())
@@ -2410,6 +2628,17 @@ capabilities = ["registries"]
         let collision = block.collision_shapes.as_ref().unwrap();
         assert_eq!(collision.property_names(), ["axis"]);
         assert!(collision.values["x"].is_empty());
+    }
+
+    /// A mod of more than 65,536 small files loads.
+    #[test]
+    fn a_mod_may_hold_more_than_65536_files() {
+        let names: Vec<String> = (0..70_000)
+            .map(|i| format!("assets/ruby/textures/block/t{i}.png"))
+            .collect();
+        let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b""[..])).collect();
+        let content = hmod("many-files", MANIFEST_TEXT, &files).unwrap();
+        assert_eq!(content.files.len(), 70_000);
     }
 
     pub(super) fn hmod(
@@ -2652,6 +2881,7 @@ capabilities = ["registries"]
                 sign_text_glow: None,
                 base_block: None,
                 scaffolding_collision: false,
+                suspicious_stew_effects: Vec::new(),
             }]
         );
         assert_eq!(content.items[0].id, "ruby:ruby");
@@ -2918,26 +3148,34 @@ capabilities = ["registries"]
         let files: &[(&str, &[u8])] = &[
             (
                 "data/ruby/horizon/menu/press.json",
-                br#"{"slots": 9, "data_slots": 2, "results": [7, 8]}"#,
+                br#"{"slots": 9, "data_slots": 2, "results": [7, 8], "inputs": [0, 1]}"#,
             ),
             ("data/ruby/horizon/menu/bag.json", br#"{"slots": 4}"#),
             (
                 "data/ruby/horizon/menu/station.json",
-                br#"{"slots": 16, "results": [11], "crafting": {"grid": 1, "result": 0}, "links": {"from": 12, "count": 4}}"#,
+                br#"{"slots": 16, "results": [11], "inputs": [10, 12], "crafting": {"grid": 1, "result": 0}, "links": {"from": 12, "count": 4}}"#,
             ),
         ];
         let content = hmod("menus", MANIFEST_TEXT, files).unwrap();
         let menus: Vec<_> = content
             .menu_types
             .iter()
-            .map(|m| (m.id.as_str(), m.slots, m.data_slots, m.results.clone()))
+            .map(|m| {
+                (
+                    m.id.as_str(),
+                    m.slots,
+                    m.data_slots,
+                    m.results.clone(),
+                    m.inputs.clone(),
+                )
+            })
             .collect();
         assert_eq!(
             menus,
             [
-                ("ruby:bag", 4, 0, vec![]),
-                ("ruby:press", 9, 2, vec![7, 8]),
-                ("ruby:station", 16, 0, vec![11])
+                ("ruby:bag", 4, 0, vec![], vec![]),
+                ("ruby:press", 9, 2, vec![7, 8], vec![0, 1]),
+                ("ruby:station", 16, 0, vec![11], vec![10, 12])
             ]
         );
         let links: Vec<_> = content.menu_types.iter().map(|m| m.links).collect();
@@ -2975,6 +3213,31 @@ capabilities = ["registries"]
                 "menu-twice",
                 r#"{"slots": 3, "results": [1, 1]}"#,
                 "result 1 is listed twice",
+            ),
+            (
+                "menu-input-past",
+                r#"{"slots": 3, "inputs": [3]}"#,
+                "input 3 is past the last slot, 2",
+            ),
+            (
+                "menu-input-twice",
+                r#"{"slots": 3, "inputs": [1, 1]}"#,
+                "input 1 is listed twice",
+            ),
+            (
+                "menu-input-result",
+                r#"{"slots": 3, "results": [2], "inputs": [2]}"#,
+                "input 2 is also a result",
+            ),
+            (
+                "craft-inputs-grid",
+                r#"{"slots": 10, "inputs": [2], "crafting": {"grid": 0, "result": 9}}"#,
+                "inputs lists a crafting slot",
+            ),
+            (
+                "craft-inputs-result",
+                r#"{"slots": 10, "inputs": [9], "crafting": {"grid": 0, "result": 9}}"#,
+                "inputs lists a crafting slot",
             ),
             ("menu-key", r#"{"slots": 3, "rows": 1}"#, "unknown field"),
             (
@@ -3331,6 +3594,24 @@ capabilities = ["registries"]
                 content.blocks[0].properties.push_reaction.unwrap().name(),
                 name
             );
+        }
+    }
+
+    #[test]
+    fn blocks_choose_vanilla_instruments_and_property_flags() {
+        for expected in NoteInstrument::ALL {
+            let name = expected.name();
+            let text = format!(
+                r#"{{"template":"minecraft:stone","properties":{{"instrument":"{name}","ignited_by_lava":true,"replaceable":true,"skip_same_block_faces":true}}}}"#
+            );
+            let files: &[(&str, &[u8])] = &[("data/ruby/horizon/block/tone.json", text.as_bytes())];
+            let content = hmod("instrument", MANIFEST_TEXT, files).unwrap();
+            let props = &content.blocks[0].properties;
+            assert_eq!(props.instrument, Some(expected));
+            assert_eq!(props.instrument.unwrap().name(), name);
+            assert_eq!(props.ignited_by_lava, Some(true));
+            assert_eq!(props.replaceable, Some(true));
+            assert_eq!(props.skip_same_block_faces, Some(true));
         }
     }
 
@@ -4172,6 +4453,7 @@ capabilities = ["registries"]
     #[test]
     fn an_archive_entry_with_another_separator_is_refused() {
         use std::io::Write;
+
         let read = |name: &str, extra: &str| {
             let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
             let options = zip::write::SimpleFileOptions::default();
@@ -4309,6 +4591,14 @@ capabilities = ["registries"]
             )],
         );
         assert!(e.contains("push_reaction"), "{e}");
+        let e = refused(
+            "instrument",
+            &[(
+                "data/ruby/horizon/block/a.json",
+                br#"{"template":"minecraft:stone","properties":{"instrument":"KAZOO"}}"#,
+            )],
+        );
+        assert!(e.contains("instrument") && e.contains("KAZOO"), "{e}");
         refused("shape-reversed", &[("data/ruby/horizon/block/a.json", br#"{"template":"minecraft:stone","shapes":{"properties":["axis"],"values":{"x":[[1,0,0,0,1,1]]}}}"#)]);
         refused("shape-malformed", &[("data/ruby/horizon/block/a.json", br#"{"template":"minecraft:stone","shapes":{"properties":["axis"],"values":{"x":[[0,0,0,1,1]]}}}"#)]);
         refused(
@@ -4525,6 +4815,292 @@ capabilities = ["registries"]
 }
 
 #[cfg(test)]
+mod large_content_tests {
+    use super::*;
+    use crate::manifest::{Manifest, Package, Rules};
+
+    fn manifest() -> Manifest {
+        Manifest::parse_with(
+            r#"
+id = "bigmod"
+name = "Big Mod"
+version = "0.1.0"
+api = "0.2"
+side = "both"
+capabilities = ["registries"]
+"#,
+            Rules::Current,
+        )
+        .unwrap()
+    }
+
+    fn write_marker(root: &Path) {
+        let path = root.join("data/bigmod/horizon/item/marker.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, br#"{"template":"minecraft:paper"}"#).unwrap();
+    }
+
+    fn write_fillers(root: &Path, count: usize) {
+        let dir = root.join("assets/bigmod/filler");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..count {
+            std::fs::write(dir.join(format!("{i}.txt")), b"").unwrap();
+        }
+    }
+
+    fn make_folder(name: &str, fillers: usize) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-bigmod-{}-{}-{name}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_marker(&dir);
+        write_fillers(&dir, fillers);
+        dir
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn folder_content_over_65536_files_loads() {
+        let dir = make_folder("folder-70k", 70_000);
+        let content = Content::read(&dir, &manifest()).unwrap();
+        assert!(
+            content
+                .files
+                .iter()
+                .any(|f| f == "data/bigmod/horizon/item/marker.json")
+        );
+        assert!(
+            content
+                .files
+                .iter()
+                .any(|f| f == "assets/bigmod/filler/69999.txt")
+        );
+        assert!(content.files.len() >= 70_001);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn hmod_content_over_65536_files_loads() {
+        let dir = make_folder("hmod-70k", 70_000);
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for entry in walkdir(&dir) {
+            let rel = entry
+                .strip_prefix(&dir)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            files.push((rel, std::fs::read(&entry).unwrap()));
+        }
+        let manifest_text = r#"
+id = "bigmod"
+name = "Big Mod"
+version = "0.1.0"
+api = "0.2"
+side = "both"
+capabilities = ["registries"]
+"#;
+        let bytes = Package::write_files(
+            manifest_text,
+            &files
+                .iter()
+                .map(|(n, b)| (n.as_str(), b.as_slice()))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let out = std::env::temp_dir().join(format!("horizon-bigmod-{}.hmod", std::process::id()));
+        std::fs::write(&out, &bytes).unwrap();
+        let pkg = Package::read(&out).unwrap();
+        let content = Content::read(&out, &pkg.manifest).unwrap();
+        assert!(
+            content
+                .files
+                .iter()
+                .any(|f| f == "data/bigmod/horizon/item/marker.json")
+        );
+        assert_eq!(content.items.len(), 1);
+        assert_eq!(content.items[0].id, "bigmod:marker");
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_file(out);
+    }
+
+    fn walkdir(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                out.extend(walkdir(&path));
+            } else if meta.is_file() {
+                out.push(path);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn content_file_limit_parse_fallbacks() {
+        assert_eq!(parse_max_files(None), MAX_FILES);
+        assert_eq!(parse_max_files(Some("200001")), 200001);
+        assert_eq!(parse_max_files(Some("0")), MAX_FILES);
+        assert_eq!(parse_max_files(Some("nope")), MAX_FILES);
+    }
+
+    /// Invoked in a separate process by `content_file_limit_boundary_is_enforced`
+    /// with `HORIZON_MAX_CONTENT_FILES` set only for the child; reports each
+    /// enforcement path's verdict on stderr as `PROBE folder=.. package=.. content=..`.
+    #[test]
+    fn content_file_limit_child_probe() {
+        let Some(dir) = std::env::var_os("HORIZON_CONTENT_LIMIT_PROBE_DIR") else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let fillers: usize = std::env::var("HORIZON_CONTENT_LIMIT_PROBE_FILLERS")
+            .unwrap()
+            .parse()
+            .unwrap();
+        write_marker(&dir);
+        write_fillers(&dir, fillers);
+        let verdict = |r: &Result<(), String>| if r.is_ok() { "ok" } else { "err" };
+        let folder = Content::read(&dir, &manifest()).map(|_| ());
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for entry in walkdir(&dir) {
+            let rel = entry
+                .strip_prefix(&dir)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            files.push((rel, std::fs::read(&entry).unwrap()));
+        }
+        // Build the zip directly: Package::write_files self-validates and would
+        // refuse the over-cap archive before Package::read ever sees it.
+        let manifest_text = r#"
+id = "bigmod"
+name = "Big Mod"
+version = "0.1.0"
+api = "0.2"
+side = "both"
+capabilities = ["registries"]
+"#;
+        let bytes = {
+            use std::io::Write;
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file(crate::manifest::MANIFEST, options).unwrap();
+            zip.write_all(manifest_text.as_bytes()).unwrap();
+            for (name, data) in &files {
+                zip.start_file(name.as_str(), options).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+        let out = dir.with_extension("hmod");
+        std::fs::write(&out, &bytes).unwrap();
+        let fallback = manifest();
+        let (package, content) = match Package::read(&out) {
+            Ok(pkg) => {
+                let content = Content::read(&out, &pkg.manifest).map(|_| ());
+                (Ok(()), content)
+            }
+            Err(e) => (Err(e), Content::read(&out, &fallback).map(|_| ())),
+        };
+        eprintln!(
+            "PROBE folder={} package={} content={}",
+            verdict(&folder),
+            verdict(&package),
+            verdict(&content)
+        );
+        let _ = std::fs::remove_file(out);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn content_file_limit_boundary_is_enforced() {
+        // Cap 2: marker + 1 filler is exactly the cap (accept); +2 fillers is
+        // cap plus one (reject), through folder loading, archive loading and
+        // package validation, each in a subprocess with its own env override.
+        for (fillers, expected) in [(1usize, "ok"), (2, "err")] {
+            let dir = make_folder("limit-boundary", 0);
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--include-ignored",
+                    "--exact",
+                    "content::large_content_tests::content_file_limit_child_probe",
+                    "--nocapture",
+                ])
+                .env(MAX_FILES_ENV, "2")
+                .env("HORIZON_CONTENT_LIMIT_PROBE_DIR", &dir)
+                .env("HORIZON_CONTENT_LIMIT_PROBE_FILLERS", fillers.to_string())
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.status.success(), "{text}");
+            let probe = format!("PROBE folder={expected} package={expected} content={expected}");
+            assert!(text.contains(&probe), "fillers={fillers}: {text}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn duplicate_and_invalid_paths_still_rejected() {
+        let dir = make_folder("invalid", 0);
+        std::fs::write(dir.join("assets/bigmod/BadName.txt"), b"").unwrap();
+        let err = Content::read(&dir, &manifest()).unwrap_err();
+        assert!(err.contains("not a plain assets/ or data/ path") || err.contains("rename it"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oversized_file_still_rejected() {
+        let dir = make_folder("oversized", 0);
+        let path = dir.join("assets/bigmod/big.bin");
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(MAX_FILE + 1).unwrap();
+        let err = Content::read(&dir, &manifest()).unwrap_err();
+        assert!(err.contains("is over"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn total_size_still_rejected() {
+        // MAX_TOTAL is 512MiB; create files whose declared sizes exceed it by using sparse? set_len works.
+        let dir = make_folder("total", 0);
+        for i in 0..33 {
+            let p = dir.join(format!("assets/bigmod/filler/{i}.bin"));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let f = std::fs::File::create(&p).unwrap();
+            f.set_len(16 * 1024 * 1024).unwrap(); // 16MiB each, 33 files = 528MiB
+        }
+        let err = Content::read(&dir, &manifest()).unwrap_err();
+        assert!(err.contains("content is over") || err.contains("is over"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn perf_scan_100k_files() {
+        let dir = make_folder("perf-100k", 100_000);
+        let start = std::time::Instant::now();
+        let content = Content::read(&dir, &manifest()).unwrap();
+        let elapsed = start.elapsed();
+        eprintln!("scanned {} files in {:?}", content.files.len(), elapsed);
+        assert!(content.files.len() >= 100_001);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
 mod waterlogged_tests;
 
 #[cfg(test)]
@@ -4604,6 +5180,48 @@ mod context_shape_tests {
                 .unwrap_err()
                 .contains("no item to name")
         );
+    }
+
+    #[test]
+    fn block_file_parses_and_validates_suspicious_stew_effects() {
+        let plain: BlockFile = serde_json::from_str(r#"{"template":"minecraft:poppy"}"#).unwrap();
+        assert!(plain.suspicious_stew_effects.is_empty());
+
+        let flower: BlockFile = serde_json::from_str(
+            r#"{"template":"minecraft:poppy","suspicious_stew_effects":[{"id":"minecraft:night_vision","duration":100},{"id":"glowing"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            flower.suspicious_stew_effects,
+            vec![
+                SuspiciousStewEffect {
+                    id: "minecraft:night_vision".into(),
+                    duration: 100,
+                },
+                SuspiciousStewEffect {
+                    id: "glowing".into(),
+                    duration: DEFAULT_SUSPICIOUS_STEW_DURATION,
+                },
+            ]
+        );
+
+        let mut block = Block {
+            id: "test:bad_flower".into(),
+            template: "minecraft:poppy".into(),
+            suspicious_stew_effects: vec![SuspiciousStewEffect {
+                id: "BAD:ID".into(),
+                duration: 160,
+            }],
+            ..Default::default()
+        };
+        assert!(check_block(&block).is_err());
+
+        block.suspicious_stew_effects = flower.suspicious_stew_effects;
+        assert!(check_block(&block).is_ok());
+        for duration in [0, -1] {
+            block.suspicious_stew_effects[0].duration = duration;
+            assert!(check_block(&block).unwrap_err().contains("duration"));
+        }
     }
 }
 

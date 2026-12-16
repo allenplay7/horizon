@@ -103,6 +103,9 @@ pub trait ExternalPipeline: Send + std::any::Any {
     }
     /// Its shadow passes, from the lists of what the light sees.
     fn draw_shadow(&mut self, _draws: ShadowDraws<'_>) {}
+    /// A frame's commands never reached the GPU (#13624): what it kept from frame to frame
+    /// for its shadow is drawn again.
+    fn forget_kept_shadow(&mut self) {}
     /// Its passes before the world, after the shadow map.
     fn before_world(
         &mut self,
@@ -304,10 +307,27 @@ pub struct WorldTargets<'a> {
 
 /// What the renderer hands the shadow passes each frame.
 pub struct ShadowDraws<'a> {
+    pub device: &'a wgpu::Device,
     pub encoder: &'a mut wgpu::CommandEncoder,
     pub timing: Option<&'a mut PassTiming>,
     /// What the light sees, when the frame asked for a shadow view.
     pub lists: Option<ShadowLists<'a>>,
+}
+
+/// What a native pack's kept terrain shadow was drawn from (`ShadowLists::cache`), as the
+/// `shaders/` packs' cache keys theirs (`pack_post.rs` `ShadowCacheKey`).
+#[derive(Clone, Copy, PartialEq)]
+pub struct ShadowScene {
+    /// The frame's `shadow_scene_revision`.
+    pub revision: (u64, u64),
+    /// The resident sections' insertions and removals: a mesh can land after the revision
+    /// that asked for it (`Resident::insertions`).
+    pub meshes: (u64, u64),
+    /// The camera, to the bit: the terrain is drawn camera-relative, and the light's view is
+    /// the same again 8 blocks on.
+    pub camera: [u64; 3],
+    /// The tick, which animated sprites (the shadow's cutouts and translucent colour) move on.
+    pub ticks: u64,
 }
 
 /// The renderer's lists of what the light sees, and what they draw from.
@@ -317,6 +337,9 @@ pub struct ShadowLists<'a> {
     pub sections: SectionLists<'a>,
     /// The frame draws its terrain flat (`sections.flat`'s shadow calls).
     pub flat_frame: bool,
+    /// What the light's terrain is drawn from, while the Shadow Cache is on (`shadowCache`):
+    /// the pack may keep its terrain's map while that and the light's view stay as they were.
+    pub cache: Option<ShadowScene>,
     pub instances: &'a wgpu::Buffer,
     pub indirect: &'a wgpu::Buffer,
     /// The light's first draw, its solid draws and its translucent draws after them.
@@ -427,6 +450,8 @@ pub struct EntityLayers<'a> {
     pub retained: &'a wgpu::RenderPipeline,
     /// `entities` writing the colour alone (the same pipeline without `[entity] surface`).
     pub colour: &'a wgpu::RenderPipeline,
+    /// The first-person hand's colour-only pipeline, and the overlay format it was built in.
+    pub hand: (&'a wgpu::RenderPipeline, wgpu::TextureFormat),
     /// Their group 3: the pack's frame, with this frame's version of the kept resources the
     /// stage reads where it reads any.
     pub frame: &'a wgpu::BindGroup,
@@ -440,13 +465,23 @@ pub struct EntityLayers<'a> {
 
 impl EntityLayers<'_> {
     /// As drawn after the entities, where the pass has the colour target alone: the
-    /// translucent items.
+    /// translucent items and particles.
     pub fn colour_only(self) -> Self {
         Self {
             entities: self.colour,
             surface: None,
             ..self
         }
+    }
+
+    /// These layers for the first-person hand over the finished frame in `overlay`'s format,
+    /// where its pipeline was built in that format.
+    pub fn hand(self, overlay: wgpu::TextureFormat) -> Option<Self> {
+        (self.hand.1 == overlay).then_some(Self {
+            entities: self.hand.0,
+            surface: None,
+            ..self
+        })
     }
 }
 

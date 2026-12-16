@@ -70,6 +70,8 @@ const RAY_RESTART: &str = "Ray tracing: %s Until then the pack draws without it.
 const RAY_COMPILER: &str = "Ray tracing: %s This start's DirectX 12 shader compiler has none; the next start picks one that has. Until then the pack draws without it.";
 const RAY_UNSUPPORTED: &str =
     "This GPU or graphics API has no ray tracing: the pack draws without it.";
+const RAY_SOFTWARE_DISABLED: &str =
+    "Software ray tracing is off under Auto: set Ray Tracing to On to enable it.";
 const RAY_OFF: &str = "Ray tracing is off: HORIZON_RAY_TRACING is set to something other than 1.";
 /// The row's short tag while the pack waits for a restart to trace rays.
 const RAY_RESTART_TAG: &str = "Restart needed";
@@ -460,6 +462,7 @@ fn ray_note(s: &Settings, rays: Option<RayStatus>, sheets: &mut [Sheet<Tab, Item
         Some(RayStatus::Restart) => lang::tr(RAY_RESTART, &[&lang::get("options.needsRestart")]),
         Some(RayStatus::Compiler) => lang::tr(RAY_COMPILER, &[&lang::get("options.needsRestart")]),
         Some(RayStatus::Unsupported) => lang::get(RAY_UNSUPPORTED),
+        Some(RayStatus::SoftwareDisabled) => lang::get(RAY_SOFTWARE_DISABLED),
         Some(RayStatus::Off) => lang::get(off_note(
             s.horizon.ray_tracing,
             std::env::var_os("HORIZON_RAY_TRACING").is_some(),
@@ -572,7 +575,7 @@ impl ShaderScreen {
         {
             events.push(event);
         }
-        s.horizon.shader_pack = next_pack;
+        s.set_shader_pick(next_pack);
         events.push(Event::ShaderPack);
         events.push(Event::OpenShaderOptions);
         events
@@ -604,6 +607,7 @@ impl shell::Screen for ShaderScreen {
         let h = &s.horizon;
         shell::stamp_of(&(
             &h.shader_pack,
+            &s.extras.last_shader_pack,
             h.shadow_cache,
             h.ray_tracing,
             packs,
@@ -797,6 +801,7 @@ impl shell::Screen for ShaderScreen {
             // The pick goes back with its options as they were; what this screen saved over
             // them is saved again when it closes. The other pack's changes are dropped.
             s.horizon.shader_pack = before.horizon.shader_pack.clone();
+            s.extras.last_shader_pack = before.extras.last_shader_pack.clone();
             s.shader_options = before.shader_options.clone();
             if let Some(o) = s.shader_options.as_mut()
                 && let Some(written) = self.written.get(&o.pack)
@@ -807,10 +812,16 @@ impl shell::Screen for ShaderScreen {
             if s.shader_options.is_none() {
                 outputs.push(Output::Event(Event::OpenShaderOptions));
             }
-        } else if let Some(o) = s.shader_options.as_mut()
-            && let Some(was) = before.shader_options.as_ref().filter(|w| w.pack == o.pack)
-        {
-            o.restore(was.chosen.clone());
+        } else {
+            if s.extras.last_shader_pack != before.extras.last_shader_pack {
+                s.extras.last_shader_pack = before.extras.last_shader_pack.clone();
+                outputs.push(Output::Event(Event::ShaderPack));
+            }
+            if let Some(o) = s.shader_options.as_mut()
+                && let Some(was) = before.shader_options.as_ref().filter(|w| w.pack == o.pack)
+            {
+                o.restore(was.chosen.clone());
+            }
         }
         outputs
     }
@@ -832,7 +843,8 @@ impl shell::Screen for ShaderScreen {
             _ => false,
         };
         let h = (&s.horizon, &before.horizon);
-        let pick = h.0.shader_pack != h.1.shader_pack;
+        let pick = h.0.shader_pack != h.1.shader_pack
+            || s.extras.last_shader_pack != before.extras.last_shader_pack;
         Some(
             pick || h.0.shadow_cache != h.1.shadow_cache
                 || h.0.ray_tracing != h.1.ray_tracing

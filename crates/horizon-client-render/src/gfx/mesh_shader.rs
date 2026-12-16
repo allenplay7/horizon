@@ -5262,6 +5262,7 @@ mod tests {
             sprite_views: &sprite_views,
             format: color_format,
             linear: false,
+            overlay: color_format,
             msaa: false,
             sprite_tags: &[],
             sprite_materials: &[],
@@ -5269,6 +5270,7 @@ mod tests {
             retained_entities: &empty_layout,
             weather_groups: [&empty_layout, &empty_layout],
             pbr: None,
+            entity_maps: [None, None],
             looks: None,
             mesh: Some(&mesh_shape),
         };

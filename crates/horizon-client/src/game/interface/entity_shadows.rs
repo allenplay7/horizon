@@ -94,6 +94,7 @@ mod tests {
             game.carts.push(cart);
             let tnt_at = Vec3::new(20.0, 64.0, 0.0);
             game.tnts.push(crate::game::tnt::PrimedTnt {
+                ticks: 0,
                 attachment_lifetime: Default::default(),
                 rotation: [0.0, 0.0],
                 id: 903,
@@ -112,6 +113,7 @@ mod tests {
                 used_portal: false,
                 block_state: None,
                 join: Default::default(),
+                size_answer: None,
             });
             let sand = game
                 .pack
@@ -138,6 +140,7 @@ mod tests {
                 stuck: Vec3::ZERO,
                 damage: Default::default(),
                 saved: None,
+                size_answer: None,
             });
             game.crystals.push(crate::game::dragon::Crystal {
                 attachment_lifetime: Default::default(),

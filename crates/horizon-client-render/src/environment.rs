@@ -40,6 +40,13 @@ pub struct Sky {
     pub sky_color: [f32; 3],
     pub fog_color: [f32; 3],
     pub sky_light_factor: f32,
+    /// Light palette inputs independent of the vanilla formula. Older scene captures omit them.
+    #[serde(default)]
+    pub lightmap_world: i32,
+    #[serde(default)]
+    pub lightmap_weather: (f32, f32),
+    #[serde(default)]
+    pub lightning_flash: bool,
     pub sky_light_color: [f32; 3],
     pub block_light_tint: [f32; 3],
     pub ambient_light_color: [f32; 3],
@@ -921,7 +928,7 @@ impl Environment {
         dimension: &str,
         packs: &PackModifiers,
     ) -> Result<Self> {
-        Self::load_dimension_attributes(root, dimension, packs, &Json::Null)
+        Self::load_dimension_attributes(root, dimension, packs, &Json::Null, None)
     }
 
     /// Builds the data attributes first, then applies the selected resource packs.
@@ -930,6 +937,7 @@ impl Environment {
         dimension: &str,
         packs: &PackModifiers,
         extra: &Json,
+        level: Option<&str>,
     ) -> Result<Self> {
         let mut json: Json = serde_json::from_slice(
             &root.read(&format!("data/minecraft/dimension_type/{dimension}.json"))?,
@@ -945,14 +953,22 @@ impl Environment {
         if !extra["timelines"].is_null() {
             json["timelines"] = extra["timelines"].clone();
         }
-        let id = format!("minecraft:{dimension}");
+        // Pack targets and the End weather exception follow the level, which may use
+        // another dimension type's base file.
+        let default_id;
+        let id = if let Some(level) = level {
+            level
+        } else {
+            default_id = format!("minecraft:{dimension}");
+            &default_id
+        };
         let tags = crate::pack_tags::Tags::new(root);
         let mine: Vec<_> = packs
             .dimensions
             .iter()
             .filter(|m| {
                 m.targets
-                    .matches(&id, |tag| tags.contains("dimension_type", tag, &id))
+                    .matches(id, |tag| tags.contains("dimension_type", tag, id))
             })
             .collect();
         let frame = Arc::new(RwLock::new(Frame::default()));
@@ -1065,9 +1081,11 @@ impl Environment {
                 Err(e) => log::warn!("timeline {id}: {e}"),
             }
         }
-        let weather = json["has_skylight"].as_bool() == Some(true)
-            && json["has_ceiling"].as_bool() != Some(true)
-            && dimension != "the_end";
+        // Level.canHaveWeather uses the synced type's flags, not the local file's.
+        let flag = |key: &str| extra[key].as_bool().or_else(|| json[key].as_bool());
+        let weather = flag("has_skylight") == Some(true)
+            && flag("has_ceiling") != Some(true)
+            && id != "minecraft:the_end";
         if weather {
             builder.weather_layers_with(&rain, &thunder);
         }
@@ -1131,9 +1149,15 @@ impl Environment {
             return base;
         };
         made.get_or_init(|| {
-            Self::load_dimension_attributes(&base.source, &base.dimension, &base.packs, attributes)
-                .map_err(|e| log::warn!("dimension {level}: attributes refused: {e}"))
-                .ok()
+            Self::load_dimension_attributes(
+                &base.source,
+                &base.dimension,
+                &base.packs,
+                attributes,
+                None,
+            )
+            .map_err(|e| log::warn!("dimension {level}: attributes refused: {e}"))
+            .ok()
         })
         .as_ref()
         .unwrap_or(base)
@@ -1144,9 +1168,27 @@ impl Environment {
     /// client has no file for is skipped with a warning. None when the type's attributes are
     /// refused.
     pub fn with_type(base: &Environment, extra: &Json) -> Option<Environment> {
-        Self::load_dimension_attributes(&base.source, &base.dimension, &base.packs, extra)
-            .map_err(|e| log::warn!("the server's dimension type: attributes refused: {e}"))
-            .ok()
+        Self::with_level_type(base, extra, None, None)
+    }
+
+    /// The server's type supplies the base data. The level key selects pack modifiers
+    /// and controls the End weather exception, even when it differs from the type id.
+    pub fn with_level_type(
+        base: &Environment,
+        extra: &Json,
+        level: Option<&str>,
+        packed: Option<&Environment>,
+    ) -> Option<Environment> {
+        let resources = packed.unwrap_or(base);
+        Self::load_dimension_attributes(
+            &resources.source,
+            &base.dimension,
+            &resources.packs,
+            extra,
+            level,
+        )
+        .map_err(|e| log::warn!("the server's dimension type: attributes refused: {e}"))
+        .ok()
     }
 
     /// `EnvironmentAttributeSystem.getValue` of one attribute, or its dimension value without
@@ -1224,6 +1266,9 @@ impl Environment {
             sky_color: rgb("visual/sky_color"),
             fog_color: rgb("visual/fog_color"),
             sky_light_factor: float("visual/sky_light_factor"),
+            lightmap_world: 0,
+            lightmap_weather: (at.rain, at.thunder),
+            lightning_flash: false,
             sky_light_color: rgb("visual/sky_light_color"),
             block_light_tint: rgb("visual/block_light_tint"),
             ambient_light_color: rgb("visual/ambient_light_color"),
@@ -1467,6 +1512,64 @@ mod tests {
         let clock = |name: &str| if name == "test:tide" { 0 } else { 6000 };
         let value = environment.value_at("visual/sky_light_factor", &clock, (0.0, 0.0), None, None);
         assert_eq!(value, Some(Value::Float(0.5)));
+    }
+
+    #[test]
+    fn a_datapack_timeline_overrides_the_creaking_night_window() {
+        use horizon_assets::resource_source::Resource;
+        let file = |json: &str| Resource::bytes(json.as_bytes().to_vec());
+        // A data pack's timeline in place of the day one: creaking_active is
+        // on from tick 0 to 6000 only, where the built-in day track turns it
+        // on from 12600 to 23400.
+        let source = ResourceSource::indexed(std::collections::BTreeMap::from([
+            (
+                "data/minecraft/dimension_type/overworld.json".into(),
+                file(r#"{"attributes":{},"timelines":["test:cycle"]}"#),
+            ),
+            (
+                "data/test/timeline/cycle.json".into(),
+                file(
+                    r#"{"clock":"minecraft:overworld","period_ticks":24000,"tracks":{"minecraft:gameplay/creaking_active":{"modifier":"or","keyframes":[{"ticks":0,"value":true},{"ticks":6000,"value":false}]}}}"#,
+                ),
+            ),
+            // A custom dimension type's timeline: on from 12000 to 18000 only.
+            (
+                "data/test/timeline/custom_cycle.json".into(),
+                file(
+                    r#"{"clock":"minecraft:overworld","period_ticks":24000,"tracks":{"minecraft:gameplay/creaking_active":{"modifier":"or","keyframes":[{"ticks":12000,"value":true},{"ticks":18001,"value":false}]}}}"#,
+                ),
+            ),
+        ]));
+        let environment = Environment::load(&source).unwrap();
+        let at = |environment: &Environment, ticks: i64| {
+            environment.value_at(
+                "gameplay/creaking_active",
+                &|_| ticks,
+                (0.0, 0.0),
+                None,
+                None,
+            )
+        };
+        assert_eq!(
+            at(&environment, 1000),
+            Some(Value::Bool(true)),
+            "active outside the day window"
+        );
+        assert_eq!(
+            at(&environment, 14_000),
+            Some(Value::Bool(false)),
+            "inactive inside it"
+        );
+        // The same heart in a custom dimension samples that dimension's own
+        // stack, not the overworld's: inactive at 1000, active at 14000.
+        Environment::set_level_attributes(vec![(
+            "test:creaking_custom".to_owned(),
+            serde_json::json!({"timelines": ["test:custom_cycle"]}),
+        )]);
+        let custom = Environment::for_level("test:creaking_custom", &environment);
+        assert_eq!(at(custom, 1000), Some(Value::Bool(false)));
+        assert_eq!(at(custom, 14_000), Some(Value::Bool(true)));
+        Environment::set_level_attributes(Vec::new());
     }
 
     fn overworld() -> Option<Environment> {

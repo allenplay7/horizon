@@ -4,8 +4,9 @@ The compiled slices are built for these computers, the game's and, where listed,
 
 {{#sdk-hosts}}
 
-On an unsupported host, the launcher reports that native mods cannot be built on that computer. If the SDK for a
-supported build host lacks a required slice, the diagnostic names the build and the missing archives.
+Intel Macs and Windows on ARM can run the launcher but have no native SDK. Apple Silicon has client slices only.
+For an unsupported computer or side, the launcher reports that native mods cannot be built on that computer.
+If a supported build lacks a required slice, the diagnostic names the build and the missing archives.
 
 Writing a mod needs no compiled slice: the API source in `.horizon/sdk/` is the same on every computer, so
 `cargo horizon-mod` writes and checks a mod on any computer `cargo` runs on. Only building it into the game needs the

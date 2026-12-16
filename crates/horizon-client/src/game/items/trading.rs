@@ -6,7 +6,10 @@ use super::{
     Game,
     stations::{INPUT, Kind, RESULT, Station},
 };
-use horizon_client::mobs::{Species, render::VILLAGER_TYPES, villager};
+use horizon_client::mobs::{
+    Species, villager,
+    villager_types::{VillagerType, type_id},
+};
 use horizon_client::{
     hud::HudBatch,
     items::ItemStack,
@@ -99,6 +102,9 @@ pub(super) struct GameMaps<'a> {
     /// Maps made, for the caller to register: (map id, centre x, z, scale, target).
     pub(super) made: std::cell::RefCell<Vec<(i32, [i32; 3], u8, String)>>,
     pub(super) next_id: std::cell::Cell<i32>,
+    /// Shared atomic counter across concurrent regions: when present, exploration maps reserve
+    /// globally unique ids atomically so concurrent regions can never alias.
+    pub(super) pool: Option<std::sync::Arc<std::sync::atomic::AtomicI32>>,
 }
 impl merchant::MapMaker for GameMaps<'_> {
     fn with_staged(&self, edit: &mut dyn FnMut(&dyn merchant::MapMaker) -> bool) -> bool {
@@ -133,8 +139,14 @@ impl merchant::MapMaker for GameMaps<'_> {
         else {
             return stack;
         };
-        let id = self.next_id.get();
-        self.next_id.set(id + 1);
+        let id = match &self.pool {
+            Some(pool) => pool.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
+            None => {
+                let id = self.next_id.get();
+                self.next_id.set(id + 1);
+                id
+            }
+        };
         self.made
             .borrow_mut()
             .push((id, at, map.zoom, map.decoration.clone()));
@@ -222,12 +234,14 @@ impl Game<'_> {
         };
         let mut random = self.rand_sequences.lend(&sequence, self.level.seed);
         let next_map = self.peek_map_id();
+        let map_pool = self.map_id_pool();
         let tag = |t: &str| self.structure_tag(t);
         let maps = GameMaps {
             terrain: self.end.locator(),
             structure_tag: &tag,
             made: Default::default(),
             next_id: std::cell::Cell::new(next_map),
+            pool: map_pool,
         };
         let ctx = TradeContext {
             items: self.items(),
@@ -264,17 +278,15 @@ impl Game<'_> {
             .is_none_or(|t| t.unset);
         if unset {
             let m = &self.mobs[index];
-            let variant = format!(
-                "minecraft:{}",
-                VILLAGER_TYPES[m.extra.variant as usize % VILLAGER_TYPES.len()]
-            );
+            let kind = VillagerType::of(m);
+            let variant = kind.id();
             let origin = [m.position.x, m.position.y, m.position.z];
             let offers = if species == Species::WanderingTrader {
                 let mut v = Vec::new();
                 for set in ["buying", "uncommon", "common"] {
                     v.extend(self.offers_from_set(
                         &format!("minecraft:wandering_trader/{set}"),
-                        &variant,
+                        variant,
                         origin,
                     ));
                 }
@@ -284,7 +296,7 @@ impl Game<'_> {
                 let level = m.extra.villager_level.max(1);
                 let set = self.stations().trades.set_for(&profession, level);
                 if self.stations().trades.sets.contains_key(&set) {
-                    self.offers_from_set(&set, &variant, origin)
+                    self.offers_from_set(&set, variant, origin)
                 } else {
                     Vec::new()
                 }
@@ -362,10 +374,7 @@ impl Game<'_> {
         session.xp = trade.xp;
         session.level = level;
         session.profession = profession;
-        session.variant = format!(
-            "minecraft:{}",
-            VILLAGER_TYPES[m.extra.variant as usize % VILLAGER_TYPES.len()]
-        );
+        session.variant = type_id(m).to_owned();
         session.random.clone_from(&m.random);
         session.origin = [m.position.x, m.position.y, m.position.z];
         session.take_mob_clock(m);
@@ -1038,7 +1047,10 @@ impl Game<'_> {
             }
         }
         // Slots, hover highlight, carried stack, tooltip.
-        let slots: Vec<usize> = (0..36).chain([INPUT, INPUT + 1, RESULT]).collect();
+        let slots: Vec<usize> = (0..36)
+            .chain([INPUT, INPUT + 1, RESULT])
+            .filter(|&i| !self.screen_slot_hidden(i))
+            .collect();
         let drag = self.drag_view();
         self.draw_hovered_slot_highlight(batch, false, ox, oy);
         for i in slots {

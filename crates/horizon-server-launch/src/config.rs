@@ -8,6 +8,10 @@ use horizon_platform::java_properties::{Properties, date_string, now_millis};
 use horizon_platform::server_files::biome_regions::BiomeRegions;
 #[cfg(test)]
 use horizon_platform::server_files::biome_regions::MissingRegions;
+pub use horizon_platform::server_files::exploits::Exploits;
+pub use horizon_platform::server_files::mob_spawning::{
+    MAX_SPAWN_LIMIT, SpawnLimitsConfig, check_despawn_ranges,
+};
 use horizon_platform::server_files::mod_http::ModHttp;
 use horizon_platform::server_files::properties::{
     DIFFICULTIES, GAME_MODES, ServerProperties, SystemEntropy,
@@ -138,6 +142,19 @@ enabled = true               # false pauses it and keeps the webhook
 # villager_lobotomize = true
 # villager_lobotomize_check_interval = 100   # ticks between rechecks of whether a villager can move
 # max_collisions = 8
+# despawn_range_hard = 80                    # immediate despawn radius in blocks (vanilla: 128, water_ambient: 64; keep well above 24 so mobs still spawn)
+# despawn_range_soft = 28                    # idle random-despawn start radius in blocks (vanilla: 32; must be < hard)
+# [entities.spawn_limits]                    # per-category natural spawn caps; omitted keys keep vanilla, 0 disables
+# monster = 35
+# ambient = 2
+# water_ambient = 5
+
+# Vanilla item-duplication exploits stay enabled by default (1:1 26.3 parity; docs/server.md).
+# Set any of these to true to disable item duping while keeping TNT entity dupers working:
+# [exploits]
+# disable_rail_duplication = true
+# disable_carpet_duplication = true
+# disable_gravity_block_duplication = true
 
 # Players in separate areas of a level are ticked in parallel, each area (a region) on a thread of its own
 # (docs/hosting.md). Not vanilla's serial tick, so off. To turn it on:
@@ -268,6 +285,9 @@ pub struct Config {
     /// `[entities]` (docs/server.md): mob settings passed to the game; written only when it isn't the default.
     #[serde(default, skip_serializing_if = "Entities::is_default")]
     pub entities: Entities,
+    /// `[exploits]` (docs/server.md): opt-in vanilla item-duplication toggles, read by the game; written only when not default.
+    #[serde(default, skip_serializing_if = "Exploits::is_default")]
+    pub exploits: Exploits,
     /// `[regions]` (docs/hosting.md): region ticking, passed to the game; written only when it isn't the default.
     #[serde(default, skip_serializing_if = "Regions::is_default")]
     pub regions: Regions,
@@ -335,12 +355,16 @@ impl Proxy {
 
 /// `[entities]`: `villager_lobotomize = true` skips the brain of villagers that cannot move (stuck in a cell,
 /// riding something), rechecked every `villager_lobotomize_check_interval` ticks. The game reads it from the
-/// same file (game/dedicated.rs, `load_entities`).
+/// same file (game/interface/dedicated/mod.rs, `load_entities`).
 /// `[entities]`: `dab = true` runs a mob's AI less often the farther it is from the nearest player (Pufferfish's
 /// dynamic activation of brain; crates/horizon-client/src/mobs/dab.rs). Off by default: it is not vanilla's
 /// behaviour. A mob farther than `dab_start_distance` blocks runs its AI every
 /// `clamp(distance² >> dab_activation_dist_mod, 1, dab_max_tick_freq)` ticks. `max_collisions = N` limits how many
 /// other mobs one mob pushes in a tick (pushes it receives count too); 0 is vanilla's behaviour, no cap.
+/// `[entities.spawn_limits]` overrides vanilla's per-category natural mob spawn caps (`None` = vanilla default,
+/// `0` = disabled), and `despawn_range_hard` / `despawn_range_soft` tune vanilla's 128/32 despawn distances
+/// (`None` = vanilla default; `despawn_range_hard` up to 128, `despawn_range_soft` anywhere in `1..hard`;
+/// `water_ambient` stays capped at vanilla's 64 when `despawn_range_hard > 64`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Entities {
@@ -351,6 +375,12 @@ pub struct Entities {
     pub dab_max_tick_freq: u32,
     pub dab_activation_dist_mod: u32,
     pub max_collisions: u32,
+    #[serde(default, skip_serializing_if = "SpawnLimitsConfig::is_default")]
+    pub spawn_limits: SpawnLimitsConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub despawn_range_hard: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub despawn_range_soft: Option<u32>,
 }
 impl Default for Entities {
     fn default() -> Self {
@@ -363,6 +393,9 @@ impl Default for Entities {
             dab_max_tick_freq: 20,
             dab_activation_dist_mod: 8,
             max_collisions: 0,
+            spawn_limits: SpawnLimitsConfig::default(),
+            despawn_range_hard: None,
+            despawn_range_soft: None,
         }
     }
 }
@@ -377,6 +410,8 @@ impl Entities {
         if self.dab_activation_dist_mod > 30 {
             return Err("entities.dab_activation_dist_mod must be 30 or less".into());
         }
+        self.spawn_limits.check()?;
+        check_despawn_ranges(self.despawn_range_soft, self.despawn_range_hard)?;
         Ok(())
     }
 }
@@ -894,6 +929,18 @@ impl Config {
             let Some(value) = self.properties.get(key).filter(|_| !in_world(field)) else {
                 continue;
             };
+            // Only a scalar can be a `server.properties` value: anything else
+            // (an array, or a table from an unquoted dotted key) is left for
+            // `check` to refuse instead of being read as `false`.
+            if !matches!(
+                value,
+                toml::Value::String(_)
+                    | toml::Value::Integer(_)
+                    | toml::Value::Float(_)
+                    | toml::Value::Boolean(_)
+            ) {
+                continue;
+            }
             if let Some(typed) = typed_value(&property_text(value), &world[field]) {
                 world.insert(field.into(), typed);
                 self.properties.remove(key);
@@ -1030,6 +1077,28 @@ impl Config {
             return Err(format!(
                 "[properties] sets {key}: set {section}.{field} instead"
             ));
+        }
+        // TOML reads an unquoted dotted key as a table. Passing it on would set
+        // its parent key to a mangled value in server.properties and lose the
+        // setting the owner meant.
+        if let Some((key, value)) = self.properties.iter().find(|(_, value)| {
+            !matches!(
+                value,
+                toml::Value::String(_)
+                    | toml::Value::Integer(_)
+                    | toml::Value::Float(_)
+                    | toml::Value::Boolean(_)
+            )
+        }) {
+            let how = match value {
+                toml::Value::Table(table) => format!(
+                    "quote it, like \"{}\": an unquoted dotted key makes a table there",
+                    dotted_leaf(key, table)
+                ),
+                toml::Value::Array(_) => "server.properties holds one value per key".to_owned(),
+                _ => "write one value".to_owned(),
+            };
+            return Err(format!("[properties] {key}: {how}"));
         }
         Ok(())
     }
@@ -1215,6 +1284,9 @@ pub fn render(config: &Config) -> String {
         ("transfer", "max_freeze_seconds"),
         ("transfer", "max_hold_seconds"),
         ("transfer", "stop_wait_seconds"),
+        ("discord", "enabled"),
+        ("discord", "webhook"),
+        ("discord", "events"),
     ] {
         set(&mut doc, section, field, &table[section][field]);
     }
@@ -1228,6 +1300,7 @@ pub fn render(config: &Config) -> String {
         "combat",
         "biome_regions",
         "entities",
+        "exploits",
         "regions",
         "mod_http",
         "proxy",
@@ -1265,20 +1338,25 @@ pub fn sync_back(dir: &Path, written: &[(String, String)]) -> Result<Vec<String>
     let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
     let defaults = toml::Table::try_from(Config::default()).map_err(|e| e.to_string())?;
+    let mut copied = Vec::new();
     for (key, value) in &changed {
         match TYPED.iter().find(|t| t.2 == *key) {
             Some((section, field, _)) => {
                 if let Some(v) = typed_value(value, &defaults[*section][*field]) {
                     set(&mut doc, section, field, &v);
+                    copied.push((*key).to_owned());
                 }
             }
-            None => set(&mut doc, "properties", key, &loose_value(value)),
+            None => {
+                set(&mut doc, "properties", key, &loose_value(value));
+                copied.push((*key).to_owned());
+            }
         }
     }
     let updated = doc.to_string();
     Config::parse(&updated)?;
     replace(&path, &updated).map_err(|e| e.to_string())?;
-    Ok(changed.iter().map(|(k, _)| (*k).to_owned()).collect())
+    Ok(copied)
 }
 
 /// Held while `server.toml` is read, changed and written back, so two of this process's writers
@@ -1488,27 +1566,85 @@ fn set(doc: &mut toml_edit::DocumentMut, section: &str, key: &str, value: &toml:
     {
         properties.remove(untyped);
     }
-    let Some(table) = doc
+    // An inline section (`server = { port = 25565 }`) has no table to set into: expand
+    // it to a standard table first, so the write lands (and can be reported as copied).
+    if let Some(item) = doc.get_mut(section) {
+        let entries = item.as_inline_table().map(|inline| {
+            inline
+                .iter()
+                .map(|(k, v)| (k.to_owned(), v.clone()))
+                .collect::<Vec<_>>()
+        });
+        if let Some(entries) = entries {
+            let mut table = toml_edit::Table::new();
+            for (k, v) in entries {
+                table.insert(&k, toml_edit::Item::Value(v));
+            }
+            *item = toml_edit::Item::Table(table);
+        }
+    }
+    let Some(section_table) = doc
         .entry(section)
         .or_insert_with(toml_edit::table)
         .as_table_mut()
     else {
         return;
     };
+    let (table, leaf_key) = if section != "properties"
+        && let Some((sub, leaf)) = key.split_once('.')
+    {
+        let Some(subtable) = section_table
+            .entry(sub)
+            .or_insert_with(toml_edit::table)
+            .as_table_mut()
+        else {
+            return;
+        };
+        (subtable, leaf)
+    } else {
+        (section_table, key)
+    };
     let mut new = match value {
         toml::Value::String(s) => toml_edit::value(s.as_str()),
         toml::Value::Integer(n) => toml_edit::value(*n),
         toml::Value::Float(f) => toml_edit::value(*f),
         toml::Value::Boolean(b) => toml_edit::value(*b),
+        // A list stays a list: a quoted `["chat", ...]` would not read back.
+        toml::Value::Array(items) => {
+            let mut array = toml_edit::Array::new();
+            for item in items {
+                array.push(match item {
+                    toml::Value::String(s) => toml_edit::Value::from(s.as_str()),
+                    toml::Value::Integer(n) => toml_edit::Value::from(*n),
+                    toml::Value::Float(f) => toml_edit::Value::from(*f),
+                    toml::Value::Boolean(b) => toml_edit::Value::from(*b),
+                    other => toml_edit::Value::from(other.to_string()),
+                });
+            }
+            toml_edit::Item::Value(toml_edit::Value::Array(array))
+        }
         other => toml_edit::value(other.to_string()),
     };
     if let (Some(old), Some(v)) = (
-        table.get(key).and_then(|i| i.as_value()),
+        table.get(leaf_key).and_then(|i| i.as_value()),
         new.as_value_mut(),
     ) {
         *v.decor_mut() = old.decor().clone();
     }
-    table.insert(key, new);
+    table.insert(leaf_key, new);
+}
+
+/// The first leaf under a table an unquoted dotted key made: `a`, `a.b`, `a.b.c`
+/// for `a.b.c = 1`, so the hint names the whole key to quote.
+fn dotted_leaf(key: &str, table: &toml::Table) -> String {
+    let Some((name, value)) = table.iter().next() else {
+        return key.to_owned();
+    };
+    let path = format!("{key}.{name}");
+    match value {
+        toml::Value::Table(inner) => dotted_leaf(&path, inner),
+        _ => path,
+    }
 }
 
 /// How a TOML value reads in server.properties.
@@ -1785,6 +1921,28 @@ generate_structures = false
 
     /// A `server.toml` from before these keys were typed sets them under `[properties]`: it still starts, with
     /// the value as the typed key's. Set in both places, the `[properties]` one is refused as for any typed key.
+    /// An unquoted dotted key is a TOML table; passing it on would write the
+    /// parent key with a mangled value and lose the setting.
+    #[test]
+    fn a_table_under_properties_is_refused_with_the_quoted_key() {
+        let error = Config::parse("[properties]\nrcon.port = 30000\n").unwrap_err();
+        assert!(error.contains("rcon.port"), "{error}");
+        assert!(error.contains("quote"), "{error}");
+        // Quoted, it is the vanilla key and reaches server.properties.
+        let config = Config::parse("[properties]\n\"rcon.port\" = 30000\n").unwrap();
+        assert!(
+            config
+                .vanilla()
+                .contains(&("rcon.port".to_owned(), "30000".to_owned()))
+        );
+        assert!(Config::parse("[properties]\nset_name = [\"a\"]\n").is_err());
+        // A deeper unquoted key names the whole leaf to quote.
+        let deep = Config::parse("[properties]\na.b.c = 1\n").unwrap_err();
+        assert!(deep.contains("a.b.c"), "{deep}");
+        // An array on a legacy setting is refused, not adopted as `false`.
+        assert!(Config::parse("[properties]\ngenerate-structures = [true]\n").is_err());
+    }
+
     #[test]
     fn a_preset_set_under_properties_before_it_was_typed_is_taken() {
         let config = Config::parse(
@@ -1838,6 +1996,17 @@ level-type = "minecraft:amplified"
             ["spawn-protection"]
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn render_keeps_the_discord_section() {
+        let mut config = Config::parse(TEMPLATE).unwrap();
+        config.discord.enabled = false;
+        config.discord.webhook = "https://discord.com/api/webhooks/1/x".into();
+        config.discord.events = vec!["chat".into(), "kick".into()];
+        let rendered = render(&config);
+        assert!(rendered.contains("\"kick\""), "{rendered}");
+        assert_eq!(Config::parse(&rendered).unwrap(), config);
     }
 
     #[test]
@@ -2121,6 +2290,94 @@ words_file = \"../a.txt\"
     }
 
     #[test]
+    fn exploits_toggles_default_to_vanilla_and_round_trip() {
+        let def = Config::default().exploits;
+        assert!(def.is_default());
+        assert!(!def.disable_rail_duplication);
+        assert!(!def.disable_carpet_duplication);
+        assert!(!def.disable_gravity_block_duplication);
+        assert!(!TEMPLATE.lines().any(|l| l.trim() == "[exploits]"));
+        let rendered_default = render(&Config::default());
+        assert!(
+            !rendered_default.lines().any(|l| l.trim() == "[exploits]"),
+            "{rendered_default}"
+        );
+        let smp = Config::parse(&format!(
+            "{TEMPLATE}\n[exploits]\ndisable_rail_duplication = true\ndisable_carpet_duplication = true\ndisable_gravity_block_duplication = true\n"
+        ))
+        .unwrap();
+        assert!(!smp.exploits.is_default());
+        assert!(smp.exploits.disable_rail_duplication);
+        assert!(smp.exploits.disable_carpet_duplication);
+        assert!(smp.exploits.disable_gravity_block_duplication);
+        assert_eq!(Config::parse(&render(&smp)).unwrap(), smp);
+        // Partial section keeps omitted toggles at vanilla false.
+        let partial = Config::parse("[exploits]\ndisable_rail_duplication = true\n").unwrap();
+        assert!(partial.exploits.disable_rail_duplication);
+        assert!(!partial.exploits.disable_carpet_duplication);
+        assert!(!partial.exploits.disable_gravity_block_duplication);
+        // Unknown keys and wrong types are refused.
+        assert!(Config::parse("[exploits]\ndisable_rail_duplication = 0\n").is_err());
+        assert!(Config::parse("[exploits]\ndisable_tnt_duplication = true\n").is_err());
+    }
+
+    #[test]
+    fn spawn_limits_and_despawn_ranges_are_vanilla_when_omitted_and_validated() {
+        let def = Config::default().entities;
+        assert!(def.spawn_limits.is_default());
+        assert_eq!(def.despawn_range_hard, None);
+        assert_eq!(def.despawn_range_soft, None);
+        let rendered_default = render(&Config::default());
+        assert!(
+            !rendered_default.lines().any(|l| l.trim() == "[entities]"),
+            "{rendered_default}"
+        );
+
+        let tuned = Config::parse(&format!(
+            "{TEMPLATE}\n[entities]\ndespawn_range_hard = 80\ndespawn_range_soft = 28\n\
+             [entities.spawn_limits]\nmonster = 35\nambient = 0\nwater_ambient = 5\n"
+        ))
+        .unwrap();
+        assert_eq!(tuned.entities.despawn_range_hard, Some(80));
+        assert_eq!(tuned.entities.despawn_range_soft, Some(28));
+        assert_eq!(tuned.entities.spawn_limits.monster, Some(35));
+        assert_eq!(tuned.entities.spawn_limits.ambient, Some(0));
+        assert_eq!(tuned.entities.spawn_limits.water_ambient, Some(5));
+        assert_eq!(tuned.entities.spawn_limits.creature, None);
+        assert_eq!(tuned.entities.spawn_limits.axolotls, None);
+        assert_eq!(tuned.entities.spawn_limits.underground_water_creature, None);
+        assert_eq!(tuned.entities.spawn_limits.water_creature, None);
+        // Roundtrips through render without dropping or inventing keys.
+        assert_eq!(Config::parse(&render(&tuned)).unwrap(), tuned);
+
+        // Partial despawn overrides validate against vanilla's remaining bound (32 / 128).
+        let hard_only = Config::parse("[entities]\ndespawn_range_hard = 80\n").unwrap();
+        assert_eq!(hard_only.entities.despawn_range_hard, Some(80));
+        assert_eq!(hard_only.entities.despawn_range_soft, None);
+        let soft_only = Config::parse("[entities]\ndespawn_range_soft = 24\n").unwrap();
+        assert_eq!(soft_only.entities.despawn_range_soft, Some(24));
+        assert_eq!(soft_only.entities.despawn_range_hard, None);
+
+        for bad in [
+            "[entities.spawn_limits]\nmonster = -1\n",
+            "[entities.spawn_limits]\nmonster = 10001\n",
+            "[entities.spawn_limits]\nmonsters = 35\n",
+            "[entities.spawn_limits]\nmonster = \"35\"\n",
+            "[entities]\ndespawn_range_hard = 0\n",
+            "[entities]\ndespawn_range_soft = 0\n",
+            "[entities]\ndespawn_range_hard = 129\n",
+            "[entities]\ndespawn_range_hard = 32\n", // default soft is 32, so soft >= hard
+            "[entities]\ndespawn_range_soft = 128\n", // default hard is 128, so soft >= hard
+            "[entities]\ndespawn_range_hard = 80\ndespawn_range_soft = 80\n",
+            "[entities]\ndespawn_range_hard = 80\ndespawn_range_soft = 90\n",
+            "[entities]\ndespawn_range_hard = -10\n",
+            "[entities]\ndespawn_range = 80\n",
+        ] {
+            assert!(Config::parse(bad).is_err(), "expected error for:\n{bad}");
+        }
+    }
+
+    #[test]
     fn defaults_are_vanilla() {
         // Every typed default is what vanilla 26.3 writes for a missing key.
         let vanilla =
@@ -2241,6 +2498,22 @@ words_file = \"../a.txt\"
     }
 
     #[test]
+    fn an_inline_section_syncs_back_instead_of_reporting_unwritten() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-config-inline-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(FILE), "server = { port = 25565 }\n").unwrap();
+        std::fs::write(dir.join(PROPERTIES), "server-port=25566\n").unwrap();
+        let copied = sync_back(&dir, &[("server-port".into(), "25565".into())]).unwrap();
+        assert_eq!(copied, ["server-port"]);
+        let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        assert_eq!(Config::parse(&text).unwrap().server.port, 25566, "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn settings_changed_at_once_are_all_kept() {
         let dir =
             std::env::temp_dir().join(format!("horizon-server-at-once-{}", std::process::id()));
@@ -2309,6 +2582,14 @@ words_file = \"../a.txt\"
         );
         let back = Config::parse(&text).unwrap();
         assert!(!back.server.whitelist);
+        // A typed value the game wrote that does not parse is dropped, not reported copied.
+        let mut p = read_properties(&dir.join(PROPERTIES)).unwrap();
+        p.put("server-port", "abc".into());
+        std::fs::write(dir.join(PROPERTIES), p.store(None, "date", false)).unwrap();
+        let dropped = sync_back(&dir, &[("server-port".into(), "25565".into())]).unwrap();
+        assert!(dropped.is_empty(), "{dropped:?}");
+        let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        assert_eq!(Config::parse(&text).unwrap().server.port, 25565);
         assert_eq!(back.properties["spawn-protection"], toml::Value::Integer(4));
         std::fs::remove_dir_all(&dir).unwrap();
     }

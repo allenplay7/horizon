@@ -5,14 +5,14 @@ use horizon_world::registry::BlockRegistry;
 use serde_json::json;
 use std::{collections::BTreeMap, path::PathBuf};
 
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.0).unwrap();
     }
 }
 
-fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
+pub(crate) fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
     let path = std::env::temp_dir().join(format!(
         "terrain-source-{}-{}",
         std::process::id(),
@@ -95,6 +95,7 @@ fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
         model_gallery: vec![],
         animations: vec![],
         sprite_layers: BTreeMap::new(),
+        missing_sprites: Default::default(),
         emissive: vec![],
         translucent_layers: vec![false],
         sprite_mips: vec![],
@@ -104,6 +105,7 @@ fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
         connected: Default::default(),
         fusion: Default::default(),
         better_grass: None,
+        lightmaps: None,
         mod_animations: Default::default(),
         mod_pipelines: Default::default(),
         generation: 1,
@@ -557,6 +559,7 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
         model_gallery: vec![],
         animations: vec![],
         sprite_layers: BTreeMap::new(),
+        missing_sprites: Default::default(),
         emissive: vec![],
         translucent_layers: vec![false],
         sprite_mips: vec![],
@@ -566,6 +569,7 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
         connected: Default::default(),
         fusion: Default::default(),
         better_grass: None,
+        lightmaps: None,
         mod_animations: Default::default(),
         mod_pipelines: Default::default(),
         generation: 1,
@@ -926,6 +930,7 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
         model_gallery: vec![],
         animations: vec![],
         sprite_layers: BTreeMap::new(),
+        missing_sprites: Default::default(),
         emissive: vec![],
         translucent_layers: vec![false],
         sprite_mips: vec![],
@@ -935,6 +940,7 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
         connected: Default::default(),
         fusion: Default::default(),
         better_grass: None,
+        lightmaps: None,
         mod_animations: Default::default(),
         mod_pipelines: Default::default(),
         generation: 1,
@@ -1228,6 +1234,7 @@ fn hidden_row_bypass_preserves_geometry_block_entities_and_lights() {
         model_gallery: vec![],
         animations: vec![],
         sprite_layers: BTreeMap::new(),
+        missing_sprites: Default::default(),
         emissive: vec![],
         translucent_layers: vec![false],
         sprite_mips: vec![],
@@ -1237,6 +1244,7 @@ fn hidden_row_bypass_preserves_geometry_block_entities_and_lights() {
         connected: Default::default(),
         fusion: Default::default(),
         better_grass: None,
+        lightmaps: None,
         mod_animations: Default::default(),
         mod_pipelines: Default::default(),
         generation: 1,

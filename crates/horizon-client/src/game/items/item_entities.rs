@@ -112,6 +112,7 @@ impl Game<'_> {
     }
 
     pub(super) fn tick_items(&mut self) -> FxHashMap<u32, Option<Vec3>> {
+        self.native_item_sizes();
         let mut round = self.item_update_round();
         let original_moves = self.tick_dropped_items(&mut round);
         horizon_threads::work::clear_work();
@@ -126,10 +127,23 @@ impl Game<'_> {
             self.item_damage_event(at, None);
         }
     }
+    /// Whether `id` was allocated by this game during the current entity pass, so it
+    /// must wait until the next tick (`EntityTickList`).
+    ///
+    /// Region games and the server draw disjoint ID blocks from a shared pool
+    /// (`self.regions.entity_id_end != 0`), so an entity transferred from another
+    /// region's higher block can already be present with `id > self.ticked_entities_through`.
+    /// Locally allocated IDs during the pass always lie in
+    /// `(self.ticked_entities_through, self.next_entity]`.
+    pub(super) fn entity_joined_this_pass(&self, id: u32) -> bool {
+        id > self.ticked_entities_through
+            && (self.regions.entity_id_end == 0 || id <= self.next_entity)
+    }
+
     /// An item that joined during this tick's entity pass: it first ticks on
     /// the next one.
     pub(super) fn joined_during_entity_pass(&self, id: u32) -> bool {
-        id > self.ticked_entities_through || self.contact_drops.contains(&id)
+        self.entity_joined_this_pass(id) || self.contact_drops.contains(&id)
     }
     /// Return, for the hopper pass after the item tick, every item that ran its tick, with its
     /// original physics displacement when it moved.
@@ -173,7 +187,6 @@ impl Game<'_> {
         let item_type = horizon_threads::work::entity_id("minecraft:item");
         let original_len = items.len();
         for i in 0..original_len {
-            horizon_threads::work::set_entity(item_type);
             if removed[i] {
                 // Merged into an earlier item before its own tick: it never ticked.
                 round.not_ticked(items[i].id);
@@ -184,14 +197,15 @@ impl Game<'_> {
             if merging && self.joined_during_entity_pass(items[i].id) {
                 continue;
             }
-            if !ticking(
-                items[i].position.x.floor() as i32,
-                items[i].position.z.floor() as i32,
-            ) || round.canceled(items[i].id)
-                || round.halted(items[i].id)
-            {
+            let (bx, bz) = (
+                horizon_core::jmath::floor_i32(items[i].position.x),
+                horizon_core::jmath::floor_i32(items[i].position.z),
+            );
+            if !ticking(bx, bz) || round.canceled(items[i].id) || round.halted(items[i].id) {
                 continue;
             }
+            horizon_threads::work::set_chunk(bx >> 4, bz >> 4);
+            horizon_threads::work::set_entity(item_type);
             let tick_item_id = items[i].id;
             let fake_item = provenance && items[i].age == 5999 && items[i].pickup_delay == 32767;
             macro_rules! finish_each_item {
@@ -486,6 +500,7 @@ impl Game<'_> {
             }
             finish_each_item!();
         }
+        horizon_threads::work::clear_work();
         self.item_cells_scratch = cells;
         for pos in bubble_tops {
             self.bubble_column_particles(pos);
@@ -518,11 +533,15 @@ impl Game<'_> {
         gone: Vec<(horizon_core::provenance::Destroy, u32, ItemStack)>,
     ) {
         use horizon_core::provenance::{Cause, Destroy, Location};
-        let first_entity = self.next_entity;
+        let existing_dropped =
+            (!gone.is_empty() && self.provenance_on()).then(|| self.provenance_dropped_snapshot());
         self.spawn_destroyed_contents(contents);
         if gone.is_empty() {
             return;
         }
+        let Some(existing_dropped) = existing_dropped else {
+            return;
+        };
         let mut by_reason: [Vec<_>; 5] = Default::default();
         for (reason, id, stack) in gone {
             let bucket = match reason {
@@ -562,7 +581,7 @@ impl Game<'_> {
                 view.finish()
             };
             self.record_provenance_departure(
-                first_entity,
+                &existing_dropped,
                 &before,
                 &before,
                 Cause::Destroy(reason),
@@ -642,7 +661,7 @@ impl Game<'_> {
     }
     /// Puts back what a merge hook may have written to the orb `join`: a refused merge
     /// leaves both orbs as they were.
-    fn restore_orb(&mut self, join: crate::join_seq::JoinSeq, value: i32, count: u32, age: u32) {
+    fn restore_orb(&mut self, join: crate::join_seq::JoinSeq, value: i32, count: u32, age: i32) {
         if let Some(i) = self.orbs.locate(join) {
             let orb = &mut self.orbs[i];
             (orb.value, orb.count, orb.age) = (value, count, age);
@@ -812,6 +831,7 @@ impl Game<'_> {
             air: 300,
             following: None,
             fire_ticks: 0,
+            size_answer: None,
         });
         // ServerLevel.addFreshEntity.
         self.native_joins_flush(false, 0);
@@ -835,12 +855,14 @@ impl Game<'_> {
         #[cfg(test)]
         crate::game::entity::taken_pass_tests::after_take(self);
         let mut picked_id = None;
-        if let Some(area) = bounds
-            && let Some(player) = self.player.as_mut()
-        {
-            let touching = touching_orbs(&orbs, area);
+        if let Some(area) = bounds {
+            let touching: Vec<usize> = touching_orbs(&orbs, area)
+                .into_iter()
+                .filter(|&i| !self.target_removed(&super::commands::Target::Orb(orbs[i].id)))
+                .collect();
             // Player.aiStep draws before ExperienceOrb.playerTouch checks the cooldown.
             if !touching.is_empty()
+                && let Some(player) = self.player.as_mut()
                 && let Ok(pick) = player.random.next_int_bound(touching.len() as i32)
                 && self.xp_delay == 0
             {
@@ -1110,6 +1132,26 @@ impl Game<'_> {
         };
         self.player_drop(thrown);
         false
+    }
+
+    /// `Player#dropItem` for a mod's call: the selected stack thrown as the drop key throws it,
+    /// through `drop_held`'s checks. True when a stack was thrown; false for a spectator, no
+    /// eye position, a stack a part or listener kept, and an empty hand.
+    pub(in crate::game) fn drop_selected_stack(&mut self, all: bool) -> bool {
+        if self.spectator() || self.eye_position().is_none() {
+            return false;
+        }
+        if self.native_dropped_by_player_event(all) {
+            return false;
+        }
+        let Some(thrown) = horizon_client::items::take_held_drop(
+            &mut self.inventory[self.selected],
+            all,
+            false,
+        ) else {
+            return false;
+        };
+        self.player_drop(thrown).is_some()
     }
 
     /// A guest's drop key. A drop the held item's Part refused sends the

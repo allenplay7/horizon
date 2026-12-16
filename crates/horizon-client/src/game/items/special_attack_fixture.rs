@@ -62,7 +62,7 @@ impl Game<'_> {
                 "weakness", 200, 0,
             ));
         }
-        self.attack_ticks = op["ticks"].as_u64().unwrap_or(20) as u32;
+        self.attack_ticks = op["ticks"].as_i64().unwrap_or(20) as i32;
         self.world.game_time = 100;
         let at = Vec3::new(0.5, 1.0, 0.5);
         let center = match kind {
@@ -106,6 +106,7 @@ impl Game<'_> {
                     width: 1,
                     height: 1,
                     check_interval: 0,
+                    size_answer: None,
                 });
                 let (lo, hi) = self.paintings[0].bounds();
                 Vec3::new(
@@ -136,6 +137,7 @@ impl Game<'_> {
                     random: horizon_core::random::EntityRandom::own(
                         horizon_core::random::LegacyRandom::new(0),
                     ),
+                    size_answer: None,
                 });
                 let (lo, hi) = self.item_frames[0].bounds();
                 Vec3::new(

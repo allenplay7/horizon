@@ -107,6 +107,10 @@ pub trait PlacementContext {
     fn world_seed(&mut self) -> Result<i64, PlacementQueryError> {
         Err(PlacementQueryError::Unavailable)
     }
+    /// The level's dimension id (`minecraft:overworld`), when known.
+    fn dimension(&mut self) -> Result<&str, PlacementQueryError> {
+        Err(PlacementQueryError::Unavailable)
+    }
     /// Set the entity type of the spawner block entity at `position`, when one
     /// exists. The caller has already drawn the native entity choice.
     fn configure_spawner(
@@ -284,6 +288,10 @@ pub trait PlacementContext {
     }
     /// Test entity obstruction of a unit-block shape with no excluded entity.
     fn unobstructed_block(&mut self, _position: [i32; 3]) -> Result<bool, PlacementQueryError> {
+        Err(PlacementQueryError::Unavailable)
+    }
+    /// A raw noise-biome cell in the generation palette, before biome zoom.
+    fn noise_biome_is(&mut self, _quart: [i32; 3], _id: &str) -> Result<bool, PlacementQueryError> {
         Err(PlacementQueryError::Unavailable)
     }
     fn biome_identity(

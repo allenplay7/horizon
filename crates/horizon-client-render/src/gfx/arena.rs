@@ -150,7 +150,7 @@ pub(super) const LOOK_BYTES: u64 = 8;
 /// One vertex buffer of the arena; only the newest page grows.
 struct Page {
     buffer: wgpu::Buffer,
-    /// Optional shader-pack source records, one a slot (a quad's at its first vertex).
+    /// Either per-slot source records or a pack's vertex attribute stream, never both.
     sources: Option<wgpu::Buffer>,
     /// A 0.2 shader pack's quad looks (`mesher::QuadLook`), one a slot, while it reads them.
     looks: Option<wgpu::Buffer>,
@@ -196,6 +196,8 @@ pub struct Arena {
     /// A page had to go to system memory (logged once).
     spilled: bool,
     sources_enabled: bool,
+    /// The fallback vertex stream is mandatory on every page, including distant tiles.
+    attributes: bool,
     looks_enabled: bool,
     compact_min_free: u64,
     /// Tests: GPU-local pages fail as if video memory were full.
@@ -296,6 +298,7 @@ impl Arena {
             closing: None,
             spilled: false,
             sources_enabled: false,
+            attributes: false,
             looks_enabled: false,
             compact_min_free: COMPACT_MIN_FREE,
             #[cfg(test)]
@@ -390,6 +393,51 @@ impl Arena {
         self.pages[page as usize].as_ref()?.sources.as_ref()
     }
 
+    pub(super) fn attributes(&self) -> bool {
+        self.attributes
+    }
+
+    /// The two formats share a slot. Switching discards its contents, so the
+    /// renderer remeshes resident terrain before another pack can draw it.
+    pub(super) fn set_attributes(&mut self, on: bool) {
+        if self.attributes != on {
+            self.attributes = on;
+            self.sources_enabled = false;
+            for page in self.pages.iter_mut().flatten() {
+                page.sources = None;
+            }
+        }
+    }
+
+    fn source_stride(&self) -> u64 {
+        if self.attributes {
+            super::pack_atlas::Face::STRIDE
+        } else {
+            8
+        }
+    }
+
+    /// A new page's source buffer: `Some(None)` when the arena keeps none, `None` when it
+    /// keeps them and there is no memory for this one, so the page is refused rather than
+    /// made without the records `copy` and `grow` would need (#24131).
+    fn page_sources(&self, device: &wgpu::Device, capacity: u64) -> Option<Option<wgpu::Buffer>> {
+        if self.attributes {
+            return try_create(
+                device,
+                "Shader pack terrain attributes",
+                capacity * self.source_stride(),
+                wgpu::BufferUsages::VERTEX
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+            )
+            .map(Some);
+        }
+        match self.sources_enabled {
+            true => Self::source_buffer(device, capacity).map(Some),
+            false => Some(None),
+        }
+    }
+
     fn source_buffer(device: &wgpu::Device, capacity: u64) -> Option<wgpu::Buffer> {
         let bytes = capacity * 8;
         if bytes > device.limits().max_storage_buffer_binding_size {
@@ -429,14 +477,16 @@ impl Arena {
 
     /// A new page's buffer (`create`, which may spill) and its looks at `capacity`; `None`
     /// when either has no memory, dropping what was made.
-    fn new_page(
-        &mut self,
-        device: &wgpu::Device,
-        capacity: u64,
-    ) -> Option<((wgpu::Buffer, bool), Option<wgpu::Buffer>)> {
-        let made = self.create(device, capacity, true)?;
-        let looks = self.look_buffer(device, capacity)?;
-        Some((made, looks))
+    fn new_page(&mut self, device: &wgpu::Device, capacity: u64) -> Option<Page> {
+        let (buffer, host) = self.create(device, capacity, true)?;
+        Some(Page {
+            buffer,
+            host,
+            looks: self.look_buffer(device, capacity)?,
+            sources: self.page_sources(device, capacity)?,
+            capacity,
+            free: FreeList::new(capacity),
+        })
     }
 
     /// Every page gets a zeroed buffer of looks (`on`), or loses it: what is drawn is meshed
@@ -594,24 +644,12 @@ impl Arena {
         .max(len)
         .min(self.page_limit);
         // A page just large enough when memory is short, for its buffer or its looks.
-        let (((buffer, host), looks), capacity) = match self.new_page(device, capacity) {
-            Some(made) => (made, capacity),
-            None if capacity > len => (self.new_page(device, len)?, len),
+        let mut page = match self.new_page(device, capacity) {
+            Some(made) => made,
+            None if capacity > len => self.new_page(device, len)?,
             None => return None,
         };
-        let mut free = FreeList::new(capacity);
-        let start = free.take(len).expect("a new page fits one section");
-        let page = Page {
-            buffer,
-            sources: self
-                .sources_enabled
-                .then(|| Self::source_buffer(device, capacity))
-                .flatten(),
-            looks,
-            capacity,
-            free,
-            host,
-        };
+        let start = page.free.take(len).expect("a new page fits one section");
         let index = self
             .pages
             .iter()
@@ -763,11 +801,38 @@ impl Arena {
                 .then_some((i as u32, capacity))
         })
     }
-    /// A new, empty page of `capacity` vertices in video memory, made the newest
-    /// (the one that grows), for what `Renderer::shrink_translucent` moves off an
-    /// `oversized` page (`alloc_moved`) and for new ranges meanwhile. False, and
-    /// nothing changes, when video memory has no room for it: in system memory it
-    /// would slow every frame that draws it.
+    /// A section page that travel grew far past what the settled view keeps in it
+    /// (#24131), and the capacity a page of its ranges gets: half as much again as
+    /// they use (`grown`'s step), at least the first page's. A page grows in place
+    /// up to `page_limit`, so after a trip one page can hold the whole view with
+    /// nowhere to compact into (`sparsest_after_settle`). Only a page at most half
+    /// in use, that this makes `SHRINK_MIN_BYTES` smaller; none while a page is
+    /// closing. `Renderer::compact_arena` asks once terrain has settled.
+    pub fn settled_oversized(&self) -> Option<(u32, u64)> {
+        if self.closing.is_some() {
+            return None;
+        }
+        let saving = SHRINK_MIN_BYTES / self.stride;
+        self.pages.iter().enumerate().find_map(|(i, p)| {
+            let p = p.as_ref()?;
+            let used = p.capacity - p.free_vertices();
+            let capacity = (used + used / 2)
+                .max(self.initial_capacity)
+                .next_multiple_of(GRAIN)
+                .min(self.page_limit);
+            (used > 0 && 2 * used <= p.capacity && capacity + saving <= p.capacity)
+                .then_some((i as u32, capacity))
+        })
+    }
+    /// A new, empty page of `capacity` vertices in video memory, for what a shrink
+    /// (`Renderer::shrink_translucent`, `Renderer::compact_arena`) moves off an
+    /// oversized page (`alloc_moved`) and for new ranges meanwhile. It takes the
+    /// first vacant index, as `alloc`'s new pages do, so shrinking a page again and
+    /// again keeps its index low: past `visbuffer::MAX_PAGES` the renderer turns the
+    /// visibility buffer off (#24131). False, and nothing changes, when video memory
+    /// has no room for it (in system memory it would slow every frame that draws it),
+    /// or while a pack reads quad sources, for its sources: `copy` would move the
+    /// ranges without them, and the shrink waits instead.
     pub fn open_page(&mut self, device: &wgpu::Device, capacity: u64) -> bool {
         let Some(looks) = self.look_buffer(device, capacity) else {
             return false;
@@ -775,18 +840,22 @@ impl Arena {
         let Some((buffer, host)) = self.create(device, capacity, false) else {
             return false;
         };
+        let Some(sources) = self.page_sources(device, capacity) else {
+            return false;
+        };
         let free = FreeList::new(capacity);
-        self.pages.push(Some(Page {
+        let page = Page {
             buffer,
-            sources: self
-                .sources_enabled
-                .then(|| Self::source_buffer(device, capacity))
-                .flatten(),
+            sources,
             looks,
             capacity,
             free,
             host,
-        }));
+        };
+        match self.pages.iter().position(Option::is_none) {
+            Some(index) => self.pages[index] = Some(page),
+            None => self.pages.push(Some(page)),
+        }
         true
     }
     /// Stops placing vertices in `page` until `reopen`.
@@ -816,17 +885,18 @@ impl Arena {
             vertices * self.stride,
         );
         if let Some(to_sources) = self.sources(to.0) {
-            let bytes = vertices * 8;
+            let stride = self.source_stride();
+            let bytes = vertices * stride;
             if bytes > 0 {
                 match self.sources(from.0) {
                     Some(from_sources) => encoder.copy_buffer_to_buffer(
                         from_sources,
-                        from.1 * 8,
+                        from.1 * stride,
                         to_sources,
-                        to.1 * 8,
+                        to.1 * stride,
                         bytes,
                     ),
-                    None => encoder.clear_buffer(to_sources, to.1 * 8, Some(bytes)),
+                    None => encoder.clear_buffer(to_sources, to.1 * stride, Some(bytes)),
                 }
             }
         }
@@ -907,10 +977,10 @@ impl Arena {
         let Some((buffer, host)) = self.create(device, capacity, spill) else {
             return false;
         };
-        let sources = self
-            .sources_enabled
-            .then(|| Self::source_buffer(device, capacity))
-            .flatten();
+        let Some(sources) = self.page_sources(device, capacity) else {
+            return false;
+        };
+        let stride = self.source_stride();
         let old = self.pages[page].as_mut().expect("live arena page");
         let used_end = old.free.last_used_end(old.capacity);
         // Copies recorded for the old buffer run before this one; trailing free
@@ -919,7 +989,7 @@ impl Arena {
             encoder.copy_buffer_to_buffer(&old.buffer, 0, &buffer, 0, used_end * self.stride);
             if let (Some(from), Some(to)) = (&old.sources, &sources) {
                 // One record a slot, as `write_sources` and `copy` place them.
-                let bytes = used_end * 8;
+                let bytes = used_end * stride;
                 if bytes > 0 {
                     encoder.copy_buffer_to_buffer(from, 0, to, 0, bytes);
                 }
@@ -964,6 +1034,7 @@ impl Arena {
     /// Drops every page; gives back their buffers, for a [`Graveyard`].
     pub fn clear(&mut self) -> Vec<wgpu::Buffer> {
         self.closing = None;
+        self.sources_enabled = false;
         let mut released = Vec::new();
         for p in self.pages.drain(..).flatten() {
             released.push(p.buffer);
@@ -1802,12 +1873,18 @@ mod tests {
             // No video memory for the new page: nothing changes, nothing spills.
             arena.video_memory_full = true;
             let held = meshes.iter_mut().map(|(_, s)| s);
-            assert_eq!(begin_shrink(&mut arena, &device, held, part), Some(false));
+            assert_eq!(
+                begin_shrink(&mut arena, &device, held, part, Arena::oversized),
+                Some(false)
+            );
             assert_eq!((arena.closing(), arena.pages.len()), (None, 1));
             assert!(!arena.spilled);
             arena.video_memory_full = false;
             let held = meshes.iter_mut().map(|(_, s)| s);
-            assert_eq!(begin_shrink(&mut arena, &device, held, part), Some(true));
+            assert_eq!(
+                begin_shrink(&mut arena, &device, held, part, Arena::oversized),
+                Some(true)
+            );
             assert_eq!(arena.closing(), Some(0));
             // Twice the five meshes' ranges.
             assert_eq!(arena.pages[1].as_ref().unwrap().capacity, 10 * span);
@@ -1916,6 +1993,105 @@ mod tests {
         assert_eq!(shrinks(least, quarter, true), Some(2 * quarter));
         arena.closing = Some(0);
         assert_eq!(arena.oversized(), None);
+    }
+
+    /// A section page that travel grew to the limit, holding what a settled view keeps,
+    /// moves into a page half as large again as its ranges (#24131); a page more than
+    /// half in use, one that would save less than `SHRINK_MIN_BYTES`, the page it
+    /// leads to and an empty one stay.
+    #[test]
+    fn a_settled_section_page_grown_by_travel_shrinks_to_its_ranges() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, _)) = device() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let mut arena = Arena::new(&device, 4, GRAIN, false);
+        arena.page_limit = PAGE_BYTES / 4;
+        let (limit, mib) = (arena.page_limit, (1u64 << 20) / 4);
+        // `settled_oversized` looks at the counts only: a small buffer stands in.
+        let buffer = try_create(&device, "Stand-in page", 4, wgpu::BufferUsages::VERTEX).unwrap();
+        let mut shrinks = |capacity: u64, used: u64| {
+            let free = FreeList::from_ranges(BTreeMap::from([(used, capacity - used)]));
+            let buffer = buffer.clone();
+            arena.pages = vec![Some(Page {
+                sources: None,
+                looks: None,
+                buffer,
+                capacity,
+                free,
+                host: false,
+            })];
+            arena.settled_oversized().map(|(_, to)| to)
+        };
+        // As measured after a flight at render distance 12: 256 MiB for about 105 MiB.
+        let used = 105 * mib;
+        let target = (used + used / 2).next_multiple_of(GRAIN);
+        assert_eq!(shrinks(limit, used), Some(target));
+        // The page it leads to, holding the same, is not oversized.
+        assert_eq!(shrinks(target, used), None);
+        // More than half in use: compaction's to keep.
+        assert_eq!(shrinks(limit, limit / 2 + GRAIN), None);
+        // Saving less than `SHRINK_MIN_BYTES` (100 MiB for 40: 60 MiB) is not worth a move.
+        assert_eq!(shrinks(100 * mib, 40 * mib), None);
+        assert_eq!(shrinks(limit, 0), None);
+        arena.closing = Some(0);
+        assert_eq!(arena.settled_oversized(), None);
+    }
+
+    /// A page shrunk again and again keeps a low index: the page each shrink opens
+    /// takes the index the one before it left (#24131), instead of one more each time,
+    /// which past `visbuffer::MAX_PAGES` would turn the visibility buffer off.
+    #[test]
+    fn repeated_shrinks_reuse_the_vacant_page_index() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, _)) = device() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let mut arena = Arena::new(&device, 4, GRAIN, false);
+        assert!(arena.open_page(&device, GRAIN));
+        let mut live = 0;
+        arena.pages[live]
+            .as_mut()
+            .unwrap()
+            .free
+            .take(GRAIN)
+            .unwrap();
+        for _ in 0..100 {
+            // A shrink: a new page takes the range, the old one empties, `trim` returns it.
+            arena.close(live as u32);
+            assert!(arena.open_page(&device, GRAIN));
+            let (to, start) = arena.alloc_moved(GRAIN).unwrap();
+            assert_ne!(to as usize, live);
+            arena.release(live as u32, 0, GRAIN);
+            assert_eq!(arena.trim().len(), 1);
+            assert_eq!(arena.closing(), None);
+            assert_eq!(start, 0);
+            live = to as usize;
+            assert!(live < 2, "the index stays low: {live}");
+            assert!(arena.pages.len() <= 2);
+        }
+    }
+
+    /// While a pack reads quad sources, a shrink's new page without them is refused,
+    /// and nothing changes: moving ranges into it would lose their sources (#24131).
+    #[test]
+    fn a_page_opened_without_its_sources_is_refused() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, _)) = device() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let mut arena = Arena::new(&device, 4, GRAIN, false);
+        arena.sources_enabled = true;
+        assert!(arena.open_page(&device, GRAIN));
+        assert!(arena.sources(0).is_some());
+        // Sources past the device's largest storage binding cannot be made.
+        let past =
+            (device.limits().max_storage_buffer_binding_size / 8 + 1).next_multiple_of(GRAIN);
+        assert!(!arena.open_page(&device, past));
+        assert_eq!(arena.pages.len(), 1);
     }
 
     #[test]

@@ -52,6 +52,17 @@ pub(super) struct SpawnPolicy {
     pub(super) ticks: SpawnTicks,
 }
 
+impl SpawnPolicy {
+    /// Starting policy for a level that no mod has overridden: `server.toml`'s
+    /// `[entities.spawn_limits]` merged onto vanilla's caps.
+    pub(super) fn server_default() -> Self {
+        Self {
+            limits: horizon_client::mobs::spawn_tuning::default_spawn_limits(),
+            ..Self::default()
+        }
+    }
+}
+
 /// Ticks between one category's natural spawn passes (Paper's `ticks-per-spawn`),
 /// set through `LevelRef::set_ticks_per_spawn`. Vanilla: monsters every tick, creatures
 /// every 400 ticks (`ServerChunkCache`'s persistent pass), the rest every tick.
@@ -628,11 +639,20 @@ impl<'p> NearestPlayers<'p> {
 
 /// Up to this many players, a spawn start measures to every one.
 const PLAYERS_SCANNED: usize = 8;
+/// Whether any loaded mod listens to `potential_spawns`.
+fn potential_spawns_hooked() -> bool {
+    mod_api::__private::listened(mod_api::HookId::PotentialSpawns)
+}
+
 /// What a level reads of the game beyond its world view, for the serial pass (`&Game`, which also
 /// answers the server mods) and for a lane of the parallel one ([`NoGame`]).
 pub(super) trait LevelHost: Sized {
     /// The game's mobs, scanned for a box query before the grid is built.
     fn mobs(&self) -> &[Mob];
+    /// Whether server mods hear `potential_spawns` on this host (`false` on a parallel lane).
+    fn spawn_hooks(&self) -> bool {
+        false
+    }
     fn potential_spawns(&self, category: Category, pos: [i32; 3], entries: &mut Vec<SpawnEntry>);
     /// `mob_spawn_placement_check` for the level's spawn at `at`; `vanilla` where nothing listens.
     fn placement_check(
@@ -658,6 +678,9 @@ pub(super) trait LevelHost: Sized {
 impl LevelHost for &Game<'_> {
     fn mobs(&self) -> &[Mob] {
         &self.mobs
+    }
+    fn spawn_hooks(&self) -> bool {
+        potential_spawns_hooked()
     }
     fn potential_spawns(&self, category: Category, pos: [i32; 3], entries: &mut Vec<SpawnEntry>) {
         let mut canceled = false;
@@ -762,8 +785,7 @@ impl LevelHost for NoGame {
     }
     fn potential_spawns(&self, _: Category, _: [i32; 3], _: &mut Vec<SpawnEntry>) {}
 }
-/// The parts of the game a level reads, as plain shared borrows (all `Sync`), so a lane's level
-/// can have them without the `Game`.
+/// Shared borrows of the game (`Sync`) so a lane's level can read them without `Game`.
 #[derive(Clone)]
 #[cfg_attr(not(feature = "upstream-parallel-mobs"), allow(dead_code))]
 pub(super) struct SpawnHost<'g> {
@@ -1101,13 +1123,10 @@ impl horizon_client::mobs::finalize::FinalizeLevel for PassLevel<'_, '_, '_> {
         self.l.game.finalize_halloween()
     }
     fn create(&mut self, kind: &str, _: horizon_client::mobs::spawn_rules::Reason) -> Option<Mob> {
-        use horizon_world::food::Difficulty;
-        if self.l.game.world.health_rules.difficulty == Difficulty::Peaceful
-            && !horizon_client::mobs::finalize::allowed_in_peaceful(kind)
-        {
+        let t = self.l.game.res.mob_types().get(kind)?.clone();
+        if self.l.game.ui.difficulty == 0 && !t.allowed_in_peaceful() {
             return None;
         }
-        let t = self.l.game.res.mob_types().get(kind)?.clone();
         Some(Mob::new(
             self.l.provisional_id(),
             t,
@@ -1122,6 +1141,9 @@ impl horizon_client::mobs::finalize::FinalizeLevel for PassLevel<'_, '_, '_> {
 impl<H: LevelHost> SpawnLevel for Level<'_, H> {
     fn placement_check(&self, entity: &str, reason: Reason, at: [i32; 3], vanilla: bool) -> bool {
         H::placement_check(self, entity, reason, at, vanilla)
+    }
+    fn allowed_in_peaceful(&self, entity: &str, s: Species) -> bool {
+        self.host.allowed_in_peaceful(entity, s)
     }
     fn within_world_border(&self, x: i32, z: i32) -> bool {
         self.host
@@ -1184,7 +1206,7 @@ impl<H: LevelHost> SpawnLevel for Level<'_, H> {
 }
 impl<H: LevelHost> NaturalLevel for Level<'_, H> {
     fn spawn_hooks(&self) -> bool {
-        !mod_api::__private::mods().is_empty()
+        self.game.spawn_hooks()
     }
     fn position_check(
         &self,
@@ -1363,18 +1385,86 @@ impl horizon_client::mobs::spawner::SpawnerLevel for GameLevel<'_, '_> {
     fn entity_dimensions(&self, id: &str) -> Option<[f32; 2]> {
         self.game.registered_entity_dimensions(id)
     }
+    fn no_spawner_collision(&self, bounds: Aabb) -> bool {
+        // AbstractBoat.canBeCollidedWith(null), including an earlier
+        // attempt this tick that has not joined the boat list yet.
+        self.no_collision(bounds)
+            && !self
+                .game
+                .boats
+                .iter()
+                .any(|b| b.bounds().intersects(bounds))
+            && !self
+                .pending_ids
+                .borrow()
+                .iter()
+                .any(|(id, b)| b.intersects(bounds) && super::boats::any_boat_wood(id).is_some())
+    }
+    /// `EntityTypeTest.forExactClass` over the level and the tick's pending additions.
     fn count_entities(&self, id: &str, bounds: Aabb) -> usize {
-        let mobs = self
-            .mobs_near(bounds)
-            .filter(|&(i, b, ..)| self.game.mobs[i].kind.id == id && b.intersects(bounds))
-            .count();
+        let present = if self.host.mob_types.contains_key(id) {
+            self.mobs_near(bounds)
+                .filter(|&(i, b, ..)| self.game.mobs[i].kind.id == id && b.intersects(bounds))
+                .count()
+        } else {
+            self.game.spawner_non_mobs(id, bounds)
+        };
+        // One SpawnData for the whole batch: all pending non-mob
+        // roots are the same type, even for classes shared by several ids.
         let pending = self
             .pending_ids
             .borrow()
             .iter()
             .filter(|(k, b)| k == id && b.intersects(bounds))
             .count();
-        mobs + pending
+        present + pending
+    }
+}
+
+impl Game<'_> {
+    /// `EntityTypeTest.forExactClass` counts intersections, not centres.
+    /// Woods share one class for ordinary boats and another for chest boats.
+    /// The two kinds of bamboo raft each have their own class.
+    fn spawner_non_mobs(&self, id: &str, bounds: Aabb) -> usize {
+        use super::entity::{Entity as _, entity_lists_of, for_each_entity};
+
+        if let Some((wood, chest)) = super::boats::any_boat_wood(id) {
+            return self
+                .boats
+                .iter()
+                .filter(|boat| {
+                    boat.chest == chest
+                        && (boat.wood.as_ref() == "bamboo") == (wood == "bamboo")
+                        && boat.bounds().intersects(bounds)
+                })
+                .count();
+        }
+        let mut lists = entity_lists_of!(self);
+        lists.mobs = &[];
+        lists.boats = &[];
+        let mut count = 0;
+        for_each_entity!(lists, entity => {
+            if !entity.is_removed() && entity.bounds().intersects(bounds) && entity.native_type() == id {
+                count += 1;
+            }
+        });
+        // The dragon, hanging entities and other separately stored families.
+        // level_entity omits the dragon's parts, whose type is the parent's.
+        let dimensions = self.registered_entity_dimensions(id);
+        let separate = self
+            .entity_ids_off_walk()
+            .filter_map(|key| self.level_entity(key as i32))
+            .filter(|&target| self.target_type(target) == id)
+            .filter_map(|target| {
+                self.selector_target_bounds(target).or_else(|| {
+                    let [x, y, z] = self.target_position(target)?;
+                    let [w, h] = dimensions?;
+                    Some(spawn_selection::spawn_box(x, y, z, w, h))
+                })
+            })
+            .filter(|b| b.intersects(bounds))
+            .count();
+        count + separate
     }
 }
 /// Every entity type with a spawn cost in some biome, each once.
@@ -1388,13 +1478,13 @@ fn spawn_cost_types(biomes: &horizon_client::biome::Biomes) -> Vec<&str> {
     types
 }
 impl<'a> Game<'a> {
-    /// The natural spawning policy of the level `dimension`: vanilla's until a
-    /// mod sets one.
+    /// The natural spawning policy of the level `dimension`: `server.toml`'s
+    /// `[entities.spawn_limits]` (vanilla when unset) until a mod sets one.
     pub(super) fn spawn_policy(&self, dimension: mod_api::DimensionKey) -> SpawnPolicy {
         self.spawn_policies
             .get(&dimension)
             .copied()
-            .unwrap_or_default()
+            .unwrap_or_else(SpawnPolicy::server_default)
     }
     /// What a level reads of the game besides its world view.
     pub(super) fn spawn_host(&self) -> SpawnHost<'_> {
@@ -1847,8 +1937,7 @@ impl<'a> Game<'a> {
             // The chunks' attempts in lanes, committed in the pass's order, where the parallel tick
             // is on and nothing keeps the draws on this thread (`parallel::lanes_for`).
             #[cfg(feature = "upstream-parallel-mobs")]
-            let lanes =
-                parallel::lanes_for(&level, scratch.candidates.len(), !categories.is_empty());
+            let lanes = parallel::lanes_for(scratch.candidates.len(), !categories.is_empty());
             #[cfg(not(feature = "upstream-parallel-mobs"))]
             let lanes: Option<usize> = None;
             #[cfg(feature = "upstream-parallel-mobs")]
@@ -3830,6 +3919,78 @@ mod tests {
             phases,
             ["spawn_raids", "spawn_natural", "spawn_custom"],
             "ServerLevel.tick ticks the raids before the chunk source's spawns"
+        );
+    }
+
+    /// `NaturalLevel::spawn_hooks` only gates `potential_spawns`: loading a mod with unrelated
+    /// hooks or other spawn hooks keeps the zero-allocation `mobs_at` fast path enabled.
+    #[test]
+    fn spawn_hooks_only_enables_potential_spawns_listeners() {
+        struct UnrelatedMod;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for UnrelatedMod {
+            fn entity_join_level(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                _: &mut mod_api::EntityJoinLevelEvent<'_>,
+            ) -> mod_api::Flow {
+                mod_api::Flow::Continue
+            }
+        }
+        struct PlacementOnly;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for PlacementOnly {
+            fn mob_spawn_placement_check(
+                &self,
+                _: &dyn mod_api::Host,
+                _: &mut mod_api::MobSpawnPlacementCheckEvent<'_>,
+            ) {
+            }
+        }
+        struct PositionOnly;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for PositionOnly {
+            fn mob_spawn_position_check(
+                &self,
+                _: &dyn mod_api::Host,
+                _: &mut mod_api::MobSpawnPositionCheckEvent<'_>,
+            ) {
+            }
+        }
+
+        assert!(!potential_spawns_hooked());
+        assert!(!NoGame.spawn_hooks());
+
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new("unrelated", Box::new(UnrelatedMod))].into(),
+            || assert!(!potential_spawns_hooked()),
+        );
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new("placement", Box::new(PlacementOnly))].into(),
+            || assert!(!potential_spawns_hooked()),
+        );
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new("position", Box::new(PositionOnly))].into(),
+            || assert!(!potential_spawns_hooked()),
+        );
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new(
+                "finalize",
+                Box::new(FinalizeMod(FinalizeAnswer::Pass)),
+            )]
+            .into(),
+            || assert!(!potential_spawns_hooked()),
+        );
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new(
+                "potential",
+                Box::new(SulfurCubesOnly),
+            )]
+            .into(),
+            || {
+                assert!(potential_spawns_hooked());
+                assert!(!NoGame.spawn_hooks());
+            },
         );
     }
 }

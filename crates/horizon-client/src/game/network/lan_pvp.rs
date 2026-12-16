@@ -23,14 +23,20 @@ use horizon_protocol::packets::play::{self, Clientbound as C};
 
 /// The player projectiles that meet other players: arrows (their hurt), and
 /// snowballs, eggs and mods' thrown types, which break on them
-/// (`Player.hurtServer` takes no 0 damage). Pearls, potions and wind charges
-/// fly past players as before.
+/// (`Player.hurtServer` takes no 0 damage), and splash and lingering potions
+/// and experience bottles, which splash where they hit a player
+/// (`AbstractThrownPotion.onHitEntity`): thrown straight up on a served
+/// world they break on their thrower falling back, where before they flew
+/// past every player to the ground (#20451). Pearls and wind charges fly
+/// past players as before.
 pub(super) fn meets_players(kind: &ProjectileKind) -> bool {
     matches!(
         kind,
         ProjectileKind::Arrow { .. }
             | ProjectileKind::Snowball
             | ProjectileKind::Egg
+            | ProjectileKind::Potion(..)
+            | ProjectileKind::ExperienceBottle
             | ProjectileKind::Thrown(_)
     )
 }
@@ -51,6 +57,9 @@ fn guest_swept(
         && !g.dead
         && !g.spectator()
         && attacker != Some(g.conn)
+        && attacker
+            .and_then(|c| host.hub.guest(c))
+            .is_none_or(|a| host.hub.viewer_sees_guest(a, g))
         && guest_bounds(g).intersects(hit_box)
 }
 
@@ -251,13 +260,20 @@ impl Game<'_> {
         }
     }
 
-    /// The player `id` that guest `conn` attacks, if it is one.
+    /// The player `id` that guest `conn` attacks, if it is one and visible to `conn`.
     pub(super) fn pvp_victim(&self, conn: u32, id: i32) -> Option<Victim> {
         let host = self.lan.as_ref()?;
+        let attacker = host.hub.guest(conn)?;
         host.hub
             .guests
             .iter()
-            .find(|g| g.entity_id == id && g.conn != conn && host.hub.here(g) && !g.dead)
+            .find(|g| {
+                g.entity_id == id
+                    && g.conn != conn
+                    && host.hub.here(g)
+                    && !g.dead
+                    && host.hub.viewer_sees_guest(attacker, g)
+            })
             .map(|g| Victim::Guest(g.conn))
     }
 

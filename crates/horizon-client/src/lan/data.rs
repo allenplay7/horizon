@@ -103,9 +103,8 @@ pub fn client_biomes(
 pub const CORE_PACK: (&str, &str, &str) = ("minecraft", "core", horizon_protocol::GAME_VERSION);
 
 /// Synchronized registries a world's data packs add entries to (or replace
-/// them in). The others stay the game's own: Horizon's gameplay reads them
-/// from the prepared resources only.
-/// Item stacks carry enchantments and trim holders by the ids in these registries.
+/// them in). Item stacks carry banner patterns, enchantments, and trim holders
+/// by the ids in these registries.
 const PACK_REGISTRIES: &[&str] = &[
     "minecraft:banner_pattern",
     "minecraft:dialog",
@@ -191,8 +190,6 @@ pub struct SyncData {
     effect_particle_ids: std::sync::Mutex<super::effect_meta::ParticleTypeIds>,
 }
 
-use crate::crafting::qualified;
-
 /// Every `*.json` under `dir`, as (path without extension relative to dir, value), sorted;
 /// a file that can't be read or doesn't parse is left out. Through `json_folder`: from the
 /// prepared data file, and read once for the tables a load builds from the same folder.
@@ -214,6 +211,31 @@ fn walk(dir: &Path, out: &mut BTreeMap<String, Value>, enchantment: bool) {
             out.insert(file.name.clone(), value);
         }
     }
+}
+
+/// The resource root's tag files of `kind` as `id -> files`: `minecraft`'s
+/// own under `data/minecraft/tags/<kind>`, and in a root built by
+/// `mod_content::build` the convention (`c`) and content mods' namespaces
+/// (`content_namespaces::tag_namespaces`), as the item tag loader reads them.
+/// A root without content mods reads exactly `minecraft`'s, as before.
+fn tag_layers(resources: &Path, kind: &str) -> BTreeMap<String, Vec<Value>> {
+    let data = resources.join("data");
+    let mut layers: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for namespace in horizon_items::content_namespaces::tag_namespaces(resources) {
+        let mut found = BTreeMap::new();
+        walk(
+            &data.join(&namespace).join("tags").join(kind),
+            &mut found,
+            false,
+        );
+        for (name, value) in found {
+            layers
+                .entry(format!("{namespace}:{name}"))
+                .or_default()
+                .push(value);
+        }
+    }
+    layers
 }
 
 fn valid_resource_id(s: &str) -> bool {
@@ -619,10 +641,12 @@ impl SyncData {
     }
 
     /// First lazy load after world entry: damage definitions are the same
-    /// snapshot gameplay uses, even if `/reload` happened before the first hub.
+    /// snapshot gameplay uses, even if `/reload` happened before the first hub,
+    /// and the biome registry is the world's (`biomes`, when its packs add some).
     pub fn load_with_frozen_damage(
         resources: &Path,
         overlay: &horizon_world::loot::PackOverlay,
+        biomes: Option<&crate::biome::Biomes>,
         damage: &FrozenDamage,
         defaults: &horizon_world::item_defaults::ItemDefaults,
         sources: &crate::crafting::ResolvedSources,
@@ -630,7 +654,7 @@ impl SyncData {
         Self::load_with_frozen(
             resources,
             overlay,
-            None,
+            biomes,
             None,
             Some(damage),
             false,
@@ -858,8 +882,8 @@ impl SyncData {
         // registry's a pack has tag files for (a block made climbable).
         drop(registries_step);
         let tags_step = startup::step("sync.tags");
-        let mut tags = Self::load_tags(&root, &builtin, &dynamic, overlay.conditions);
-        Self::merge_pack_tags(&mut tags, &root, overlay, &builtin, &dynamic);
+        let mut tags = Self::load_tags(resources, &builtin, &dynamic, overlay.conditions);
+        Self::merge_pack_tags(&mut tags, resources, overlay, &builtin, &dynamic);
         Self::merge_damage_tags(&mut tags, resources, overlay, &builtin, &dynamic)?;
         Self::merge_bound_tags(&mut tags, &builtin, &dynamic, &bound_tags);
         drop(tags_step);
@@ -949,9 +973,14 @@ impl SyncData {
         self.dynamic = kept.dynamic.clone();
         self.registries = kept.registries.clone();
         self.bound_tags = kept.bound_tags.clone();
-        let root = resources.join("data/minecraft");
-        self.tags = Self::load_tags(&root, &self.builtin, &self.dynamic, overlay.conditions);
-        Self::merge_pack_tags(&mut self.tags, &root, overlay, &self.builtin, &self.dynamic);
+        self.tags = Self::load_tags(resources, &self.builtin, &self.dynamic, overlay.conditions);
+        Self::merge_pack_tags(
+            &mut self.tags,
+            resources,
+            overlay,
+            &self.builtin,
+            &self.dynamic,
+        );
         Self::merge_bound_tags(
             &mut self.tags,
             &self.builtin,
@@ -1018,8 +1047,10 @@ impl SyncData {
         {
             return Some(id);
         }
-        if let Some(ids) = self.builtin.get(registry) {
-            return ids.id(name);
+        if let Some(ids) = self.builtin.get(registry)
+            && let Some(id) = ids.id(name)
+        {
+            return Some(id);
         }
         self.dynamic
             .registries
@@ -1129,7 +1160,7 @@ impl SyncData {
     /// Without packs, the root's tags stand.
     fn merge_pack_tags(
         tags: &mut UpdateTags,
-        root: &Path,
+        resources: &Path,
         overlay: &horizon_world::loot::PackOverlay,
         builtin: &Builtin,
         dynamic: &Dynamic,
@@ -1155,7 +1186,7 @@ impl SyncData {
             {
                 continue;
             }
-            Self::merge_registry_tags(tags, root, overlay, builtin, dynamic, key, &kind);
+            Self::merge_registry_tags(tags, resources, overlay, builtin, dynamic, key, &kind);
         }
     }
     /// One registry's tags of the pack stack: the resource root's files, then
@@ -1168,7 +1199,7 @@ impl SyncData {
     /// sync. A tag that built empty is sent, with no ids.
     fn merge_registry_tags(
         tags: &mut UpdateTags,
-        root: &Path,
+        resources: &Path,
         overlay: &horizon_world::loot::PackOverlay,
         builtin: &Builtin,
         dynamic: &Dynamic,
@@ -1178,17 +1209,10 @@ impl SyncData {
         let Some(names) = Self::registry_names(builtin, dynamic, key) else {
             return;
         };
-        let mut layers: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-        let mut own = BTreeMap::new();
-        walk(&root.join("tags").join(kind), &mut own, false);
+        let mut layers = tag_layers(resources, kind);
         // A pack's filter hides the game's own tag files.
         let folder = format!("tags/{kind}");
-        for (name, value) in own {
-            let id = qualified(&name);
-            if !overlay.hides_id(&folder, &id) {
-                layers.entry(id).or_default().push(value);
-            }
-        }
+        layers.retain(|id, _| !overlay.hides_id(&folder, id));
         for (id, packs) in overlay.tag_kind(kind) {
             for bytes in packs {
                 if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
@@ -1297,12 +1321,11 @@ impl SyncData {
 
     /// TagNetworkSerialization.serializeTagsToNetwork from the tag files.
     fn load_tags(
-        root: &Path,
+        resources: &Path,
         builtin: &Builtin,
         dynamic: &Dynamic,
         _conditions: &horizon_world::conditions::LoadConditions,
     ) -> UpdateTags {
-        let tag_root = root.join("tags");
         let mut registries = Vec::new();
         let mut keys: Vec<String> = builtin
             .registries
@@ -1312,22 +1335,20 @@ impl SyncData {
             .collect();
         keys.sort();
         for key in keys {
-            let dir = tag_root.join(key.trim_start_matches("minecraft:"));
-            if !dir.is_dir() {
-                continue;
-            }
-            let mut files = BTreeMap::new();
-            walk(&dir, &mut files, false);
-            if files.is_empty() {
+            // Registries.tagsDirPath: `tags/<path>`, a mod's registry under
+            // `tags/<namespace>/<path>`.
+            let kind = match key.split_once(':') {
+                Some(("minecraft", path)) => path.to_owned(),
+                Some((ns, path)) => format!("{ns}/{path}"),
+                None => key.clone(),
+            };
+            let layers = tag_layers(resources, &kind);
+            if layers.is_empty() {
                 continue;
             }
             let Some(names) = Self::registry_names(builtin, dynamic, &key) else {
                 continue;
             };
-            let layers: BTreeMap<String, Vec<Value>> = files
-                .into_iter()
-                .map(|(name, value)| (format!("minecraft:{name}"), vec![value]))
-                .collect();
             let tags = Self::synced_tag_entries(layers, &names);
             if !tags.is_empty() {
                 registries.push(RegistryTags {
@@ -1372,9 +1393,10 @@ mod tests {
     #[test]
     fn false_conditions_do_not_suppress_lan_tag_operations() {
         let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(root.path().join("tags/dialog")).unwrap();
+        std::fs::create_dir_all(root.path().join("data/minecraft/tags/dialog")).unwrap();
         std::fs::write(
-            root.path().join("tags/dialog/conditional.json"),
+            root.path()
+                .join("data/minecraft/tags/dialog/conditional.json"),
             r#"{"neoforge:conditions":[{"type":"neoforge:false"}],"values":["minecraft:a"]}"#,
         )
         .unwrap();
@@ -1419,9 +1441,10 @@ mod tests {
     #[test]
     fn pack_tag_missing_a_required_block_is_not_sent() {
         let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(root.path().join("tags/block/mineable")).unwrap();
+        std::fs::create_dir_all(root.path().join("data/minecraft/tags/block/mineable")).unwrap();
         std::fs::write(
-            root.path().join("tags/block/mineable/pickaxe.json"),
+            root.path()
+                .join("data/minecraft/tags/block/mineable/pickaxe.json"),
             r#"{"values":["minecraft:stone"]}"#,
         )
         .unwrap();
@@ -1512,6 +1535,58 @@ mod tests {
         // still sent; only a tag that failed to build is absent.
         assert_eq!(sent("test:parent"), Some(vec![]));
         assert_eq!(sent("test:child"), Some(vec![1]));
+    }
+
+    /// #24797: the synced tags read the namespaces content mods add, as the
+    /// item tag loader does, so a vanilla tag extended with a mod's own tag
+    /// keeps loading and keeps the mod's entries.
+    #[test]
+    fn a_vanilla_tag_referencing_a_mod_tag_loads() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        std::fs::create_dir_all(data.join("minecraft/tags/item")).unwrap();
+        std::fs::create_dir_all(data.join("farmersdelight/tags/item")).unwrap();
+        std::fs::write(
+            data.join("minecraft/tags/item/signs.json"),
+            r##"{"values":["#farmersdelight:canvas_signs","minecraft:oak_sign"]}"##,
+        )
+        .unwrap();
+        std::fs::write(
+            data.join("farmersdelight/tags/item/canvas_signs.json"),
+            r#"{"values":["farmersdelight:canvas_sign"]}"#,
+        )
+        .unwrap();
+        // The root's marker lists the content mods' namespaces
+        // (`tag_namespaces` reads it).
+        std::fs::write(
+            root.path().join(horizon_items::content_namespaces::MARKER),
+            r#"["farmersdelight"]"#,
+        )
+        .unwrap();
+        let builtin = Builtin {
+            registries: HashMap::from([(
+                "minecraft:item".to_owned(),
+                horizon_protocol::registry::Ids::from_names(vec![
+                    "minecraft:oak_sign".into(),
+                    "farmersdelight:canvas_sign".into(),
+                ]),
+            )]),
+        };
+        let loaded = SyncData::load_tags(
+            root.path(),
+            &builtin,
+            &Dynamic::default(),
+            &horizon_world::conditions::LoadConditions::vanilla(),
+        );
+        let signs = loaded
+            .registries
+            .iter()
+            .find(|r| r.registry == "minecraft:item")
+            .and_then(|r| r.tags.iter().find(|t| t.name == "minecraft:signs"))
+            .expect("the vanilla tag loads with the mod's nested tag");
+        let mut ids = signs.ids.clone();
+        ids.sort();
+        assert_eq!(ids, [0, 1], "the vanilla entry and the mod's");
     }
 
     #[test]
@@ -1815,7 +1890,7 @@ mod tests {
     #[test]
     fn world_packs_tags_reach_every_synchronized_registry() {
         let root = std::env::temp_dir().join(format!("horizon-pack-tags-{}", std::process::id()));
-        let block_tags = root.join("tags/block");
+        let block_tags = root.join("data/minecraft/tags/block");
         std::fs::create_dir_all(block_tags.join("mineable")).unwrap();
         std::fs::write(
             block_tags.join("climbable.json"),

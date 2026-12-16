@@ -119,7 +119,6 @@ fn unbacked(warned: &AtomicBool, owner: Owner, what: &str) {
         );
     }
 }
-static DIMENSION_WARNED: AtomicBool = AtomicBool::new(false);
 static BIOME_WARNED: AtomicBool = AtomicBool::new(false);
 static BLOCK_ENTITY_WARNED: AtomicBool = AtomicBool::new(false);
 
@@ -151,8 +150,7 @@ impl FeatureContext for Placing<'_> {
         self.world.seed()
     }
     fn dimension(&mut self) -> Option<&str> {
-        unbacked(&DIMENSION_WARNED, self.owner, "the dimension id");
-        None
+        self.world.dimension()
     }
     fn state(&self, block: BlockKey) -> BlockState {
         self.worker.state(block)
@@ -177,6 +175,12 @@ impl FeatureContext for Placing<'_> {
     fn biome(&mut self, _: [i32; 3]) -> Option<BiomeKey> {
         unbacked(&BIOME_WARNED, self.owner, "the biome at a position");
         None
+    }
+    fn noise_biome_is(&mut self, quart: [i32; 3], id: &str) -> Option<bool> {
+        self.world.noise_biome_is(quart, id)
+    }
+    fn sea_level(&mut self) -> Option<i32> {
+        self.world.sea_level()
     }
     fn ensure_can_write(&mut self, pos: [i32; 3]) -> bool {
         self.world.ensure_can_write(pos)

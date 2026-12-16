@@ -115,14 +115,15 @@ impl Game<'_> {
         let (world, facts) = (&self.world, self.res.facts());
         let (registry, collision) = (self.pack.assets.registry, self.collision);
         let mut tops = Vec::new();
-        let rocket = Rocket::bounds_at;
+        let dims = r.dims();
+        let rocket = |p| Rocket::bounds_for_dims(p, dims);
         let effects = horizon_client::falling_block::Effects {
             bounds: rocket,
             from,
             to: r.position,
             original: recorded.then_some(wanted),
         };
-        let stuck = horizon_client::falling_block::apply_effects_from_blocks_of(
+        let applied = horizon_client::falling_block::apply_effects_from_blocks_of(
             effects,
             &mut r.velocity.clone(),
             &mut r.fall_distance,
@@ -139,7 +140,7 @@ impl Game<'_> {
                 }
             },
         );
-        if let Some(multiplier) = stuck {
+        if let Some(multiplier) = applied.stuck {
             r.stuck = multiplier;
         }
         for pos in tops {
@@ -187,12 +188,14 @@ impl Game<'_> {
             on_ground: false,
             horizontal_collision: false,
             has_been_shot: false,
+            can_break: None,
             silent: false,
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             was_touching_water: false,
             first_tick: true,
             fire_ticks: 0,
+            size_answer: None,
         }
     }
     /// `FireworkRocketItem.useOn`: launch from the clicked point.
@@ -368,6 +371,7 @@ impl Game<'_> {
         };
     }
     pub(super) fn tick_rockets(&mut self) {
+        self.native_rocket_sizes();
         let targets = if self.rockets.is_empty() {
             Vec::new()
         } else {
@@ -658,6 +662,7 @@ impl Game<'_> {
                     amount,
                     Damage::fireworks(attacker, at),
                 );
+                self.settle_creaking_hurt(id);
                 // LivingEntity.hurtServer: a player's rocket makes them the
                 // last player to hurt it (`setLastHurtByPlayer`), so its death
                 // message names them and their item.

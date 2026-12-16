@@ -33,6 +33,11 @@ impl FeatureType for Pillar {
         let Some(ground) = context.height(HeightmapType::WorldSurfaceWg, x, z) else {
             return Ok(false);
         };
+        if context.sea_level().is_none_or(|sea| ground <= sea)
+            || context.noise_biome_is([x >> 2, ground >> 2, z >> 2], "test:plateau") != Some(true)
+        {
+            return Ok(false);
+        }
         let state = context.state(self.block);
         let lean = if lean {
             context.random().next_int_bound(2)
@@ -57,6 +62,8 @@ struct World {
     registry: &'static BlockRegistry,
     air: BlockStateId,
     stone: BlockStateId,
+    seed: Option<i64>,
+    dimension: Option<&'static str>,
     writes: Vec<([i32; 3], BlockStateId)>,
     /// Each write's flags, in order.
     flags: Vec<i32>,
@@ -67,6 +74,8 @@ impl World {
             registry,
             air: registry.default_state("minecraft:air").unwrap(),
             stone: registry.default_state("minecraft:stone").unwrap(),
+            seed: Some(0),
+            dimension: Some("minecraft:overworld"),
             writes: Vec::new(),
             flags: Vec::new(),
         }
@@ -86,6 +95,12 @@ impl ModFeatureWorld for World {
     fn block_in_tag(&mut self, _: [i32; 3], _: &str) -> Option<bool> {
         None
     }
+    fn sea_level(&mut self) -> Option<i32> {
+        Some(63)
+    }
+    fn noise_biome_is(&mut self, [x, y, z]: [i32; 3], id: &str) -> Option<bool> {
+        Some(id == "test:plateau" && x >= 0 && y == 16 && z == 0)
+    }
     fn ensure_can_write(&mut self, _: [i32; 3]) -> bool {
         true
     }
@@ -103,7 +118,10 @@ impl ModFeatureWorld for World {
         Some(64)
     }
     fn seed(&mut self) -> Option<i64> {
-        Some(0)
+        self.seed
+    }
+    fn dimension(&mut self) -> Option<&str> {
+        self.dimension
     }
     fn min_y(&mut self) -> Option<i32> {
         Some(-64)
@@ -201,6 +219,11 @@ fn a_registered_feature_type_decodes_and_places_through_the_engine_world() {
     // Leaning by the draw (x + 1), from the surface up; (1, 65, 0) is stone already.
     let stone = world.stone;
     assert_eq!(world.writes, [([1, 64, 0], stone), ([1, 66, 0], stone)]);
+    assert_eq!(
+        pillar.place(&mut world, &mut Fixed(1), [-1, 70, 0]),
+        Ok(false)
+    );
+    assert_eq!(world.writes.len(), 2);
     assert_eq!(world.flags, [3, 3]);
 }
 
@@ -449,5 +472,60 @@ fn a_wasm_mods_feature_type_is_refused_by_name() {
         "boulder",
         Vec::new(),
         Arc::new(Breaks),
+    );
+}
+
+#[test]
+fn feature_context_forwards_seed_and_dimension() {
+    use std::sync::Mutex;
+
+    struct Recorder(Arc<Mutex<Vec<(Option<i64>, Option<String>)>>>);
+    impl FeatureType for Recorder {
+        fn place(
+            &self,
+            context: &mut dyn FeatureContext,
+            _: [i32; 3],
+        ) -> Result<bool, FeatureError> {
+            let seed = context.seed();
+            let dimension = context.dimension().map(str::to_owned);
+            self.0.lock().unwrap().push((seed, dimension));
+            Ok(true)
+        }
+    }
+
+    mod_platform::__private::part_tests::install_parts_fixture(&[]).unwrap();
+    let registry = registry();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let adapter = TypeAdapter {
+        owner: Owner {
+            mod_id: "test",
+            id: "test:recorder",
+        },
+        config: Arc::new([]),
+        feature_type: Arc::new(Recorder(seen.clone())),
+    };
+    let feature = adapter.decode(r#"{"type":"test:recorder"}"#).unwrap();
+
+    let mut world = World::new(registry);
+    world.seed = Some(42);
+    world.dimension = Some("minecraft:the_nether");
+    assert_eq!(
+        feature.place(&mut world, &mut Fixed(0), [0, 64, 0]),
+        Ok(true)
+    );
+
+    world.seed = None;
+    world.dimension = None;
+    assert_eq!(
+        feature.place(&mut world, &mut Fixed(0), [0, 64, 0]),
+        Ok(true)
+    );
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (Some(42), Some("minecraft:the_nether".to_owned())),
+            (None, None),
+        ]
     );
 }

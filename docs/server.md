@@ -26,6 +26,9 @@ The dedicated server is the game itself, run headless:
 - **Network.** Players join through the play-state hub that Open to LAN uses (`crates/horizon-client/src/lan`).
   Status ping, legacy ping, compression, login gate (bans, whitelist, IP bans), operator permission levels,
   the player limit with `bypassesPlayerLimit`, MOTD and `server-icon.png` all follow `server.properties`.
+  `sync-chunk-writes=false` is honoured: region batch commits skip `sync_data` and write through the
+  page cache. `enable-jmx-monitoring`, `use-native-transport` and `text-filtering-config` are parsed
+  for file compatibility and deliberately unhonoured; they name Java-only machinery.
 - **Main loop.** It ticks at 20 TPS on one thread, with chunk generation and lighting on the worker pool.
   Chunks stay loaded around every player (`lan_update_streaming`), or around the spawn while nobody is
   online. It supports `pause-when-empty-seconds`, `player-idle-timeout` and the autosave.
@@ -502,7 +505,7 @@ On the first start, `HORIZON_EULA=true` and `HORIZON_WORLD`, `HORIZON_SEED`, `HO
 `HORIZON_GENERATOR_SETTINGS`, `HORIZON_PORT`,
 `HORIZON_WHITELIST`, `HORIZON_PLAYERS` and `HORIZON_OP` answer `init`'s questions; without the EULA answer
 the container exits and says why. `docker stop` sends SIGTERM, which saves and stops cleanly (give it
-`--stop-timeout 180`). The image is published only with Ludovic's OK (it's hosted infrastructure).
+`--stop-timeout 180`). The image is published only with the council's OK (it's hosted infrastructure).
 
 **Services.**
 
@@ -623,18 +626,22 @@ refuse. `level-type`, `generator-settings` and `generate-structures` were `[prop
 typed: a file that sets one there and not under `[world]` still starts, the value read as the typed key's. There is no `backups.before_update` setting: an update always backs up the world first (section 7).
 
 - **`[entities]`: villagers that cannot move.** Not vanilla, so off. `villager_lobotomize = true` makes the
-  engine skip the brain of a villager that is *stuck*, and `villager_lobotomize_check_interval = 100` (ticks)
-  is how often each villager is rechecked (staggered by id). The game reads the section itself, and
-  `init` leaves it out until it is set. A villager is stuck when it rides something, or when the cells it can walk to
-  (a free block at its height, down a fall of up to 3, or one block up with room above; beds and slabs count as
-  cells it can step onto) number at most 6 and no door villagers open leads out. So a 1×1 cell, a 1×2 cell with a bed, or a
-  pocket with a workstation are stuck whatever covers the head; a room of 3×3, open ground, or a cell with a door
-  are not; a sleeping villager never is. A stuck villager skips its brain (sensors,
-  behaviours, schedule, gossip spreading, sleep, farming, breeding, panic, point-of-interest searches) and
-  keeps gravity, damage, despawning, trading with its XP and level-ups, and its trades. Its job site
-  stays: while it would work (ticks 2000 to 9000 of the day) it restocks as `WorkAtPoi` does, every 300 ticks with a
-  workstation still there, at most twice a day. When the cell opens, the next recheck gives it its brain
-  back. A villager that was never free does not claim a job site or a bed.
+  engine skip the brain of a villager that is *stuck* and no longer needs it, and
+  `villager_lobotomize_check_interval = 100` (ticks) is how often each villager's movement space is rechecked
+  (staggered by id). The game reads the section itself, and `init` leaves it out until it is set. A villager
+  is stuck when it rides something, or when the cells it can walk to (a free block at its height, down a fall
+  of up to 3, or one block up with room above; beds and slabs count as cells it can step onto) number at most
+  6 and no door villagers open leads out. So a 1×1 cell, a 1×2 cell with a bed, or a pocket with a
+  workstation are stuck whatever covers the head; a room of 3×3, open ground, or a cell with a door are not;
+  a sleeping villager never is. Only an employed, trade-locked (`xp > 0` or level above 1), job-site-holding,
+  non-breeding adult villager has its brain skipped — babies, unemployed or untraded (re-rollable) villagers,
+  villagers with a pending or missing job site, and villagers that can breed or are actively breeding keep
+  their brain even in a small cell or vehicle, so trading-hall job assignment/re-rolling and breeders keep
+  working. A lobotomized villager skips its brain (sensors, behaviours, schedule, gossip spreading, sleep,
+  farming, panic, point-of-interest searches) and keeps gravity, damage, despawning, trading with its XP and
+  level-ups, and its trades. Its job site stays: while it would work (ticks 2000 to 9000 of the day) it
+  restocks as `WorkAtPoi` does, every 300 ticks with a workstation still there, at most twice a day. When the
+  cell opens, the next recheck gives it its brain back.
 - **Entity collision cap (`[entities] max_collisions`).** Off (0) is vanilla. In a crowded pen every mob pushes
   every mob it overlaps each tick, so the work grows with the square of the crowd (about 8 ms a tick on a
   79-player server with crowded chicken farms). `max_collisions = N` (not in the file until you add it) makes a
@@ -644,6 +651,73 @@ typed: a file that sets one there and not under `[world]` still starts, the valu
   in the box before the cap applies, so cramming damage is vanilla's. It covers mobs pushing mobs: players,
   boats and minecarts push as in vanilla. It reaches the game as `HORIZON_MAX_ENTITY_COLLISIONS`, at the next
   start; with the setting at 0 a variable already in the server's environment still applies.
+- **Mob spawn caps (`[entities.spawn_limits]`).** Opt-in, vanilla when omitted. Overrides vanilla's per-category
+  natural mob spawn limits (`MobCategory.getMaxInstancesPerChunk`): `monster` (70), `creature` (10), `ambient`
+  (15), `axolotls` (5), `underground_water_creature` (5), `water_creature` (5), and `water_ambient` (20). Any
+  omitted key keeps its vanilla value; `0` disables *natural* spawning of that category (for example,
+  `ambient = 0` turns off bats — world-generation creatures, spawners, patrols, phantoms, raids, and
+  reinforcements still appear), and each key accepts `0` to `10000`. Horizon already implements vanilla 1.18+'s
+  per-player `LocalMobCapCalculator` alongside the global `limit * spawnable_chunks / 289` cap: every
+  non-persistent mob counts toward every non-spectator player within 128 blocks (8 chunks), including
+  overlapping players, and both the global and per-player caps read the configured `[entities.spawn_limits]`
+  automatically, so busy SMPs can scale down total entity counts without starving spread-out players. The game
+  reads the table from `server.toml` at startup as each level's starting limits; mods can still override a level
+  at runtime: `LevelRef::set_spawn_limit` updates one category while automatically preserving configured caps
+  for other categories, whereas `LevelRef::set_spawn_limits` replaces the whole struct (so mods doing a bulk
+  update should read `spawn_limits` first before modifying selected fields):
+
+  ```toml
+  [entities.spawn_limits]
+  monster = 35
+  ambient = 2
+  water_ambient = 5
+  ```
+
+- **Mob despawn distances (`[entities] despawn_range_hard`, `despawn_range_soft`).** Opt-in, vanilla when
+  omitted. Tunes vanilla's immediate hard despawn radius (128 blocks; 64 for `water_ambient`) and idle
+  random-despawn start radius (32 blocks, `MobCategory.getNoDespawnDistance`). Both must be greater than zero
+  when set, `despawn_range_hard` may be set up to vanilla's `128`, and `despawn_range_soft` may be set anywhere
+  in `1..hard` — tighter or looser than vanilla's 32 — as long as the effective soft distance (defaulting to
+  32) stays strictly less than the effective hard distance (defaulting to 128). Because vanilla never spawns mobs
+  within 24 blocks of a player, keep `despawn_range_hard` well above `24` (values `<= 24` prevent natural
+  spawning of mobs that despawn when far away). `water_ambient` keeps vanilla's 64-block hard cap whenever
+  `despawn_range_hard > 64` so shrinking `despawn_range_hard` (for example to `80`) never expands fish despawn
+  range; setting `despawn_range_hard` below `64` shrinks `water_ambient` too, and `water_ambient`'s effective
+  soft distance is clamped to its effective hard cap (`min(soft, min(64, hard))`). Both `Mob.checkDespawn` and
+  natural spawning's far-distance check read the configured radius, while every vanilla exemption (persistent
+  mobs, nametagged fish and axolotls, bosses, villagers, golems, leashed or riding mobs, bucketed aquatic mobs,
+  raiders in a raid, patrolling mobs within 128 blocks, and animals) behaves identically to vanilla:
+
+  ```toml
+  [entities]
+  despawn_range_hard = 80
+  despawn_range_soft = 28
+  ```
+- **Item-duplication toggles (`[exploits]`).** Opt-in, vanilla when omitted: every key defaults to `false` for 1:1
+  vanilla 26.3 parity, and `init` leaves the section out until you set one. Setting a key to `true` disables only
+  that item-duplication path while keeping TNT entity dupers (used by technical farms and quarries) working:
+  - `disable_rail_duplication = false` — when `true`, if a piston move breaks and drops a rail (`rail`,
+    `powered_rail`, `detector_rail`, `activator_rail`) mid-push, Horizon cancels the duplicate moving-piston copy so
+    total rail count stays conserved.
+  - `disable_carpet_duplication = false` — when `true`, if a piston move breaks and drops a carpet (wool, moss, or
+    pale moss carpet) mid-push, Horizon cancels the duplicate moving-piston copy so total carpet count stays
+    conserved.
+  - `disable_gravity_block_duplication = false` — when `true`, a falling block (sand, gravel, concrete powder,
+    anvil, dragon egg) that teleports through an End portal does not also run the source dimension's final
+    placement/drop branch (`FallingBlockEntity.forceTickAfterTeleportToDuplicate`), so it transfers once without
+    duplicating across dimensions.
+
+  (The legacy 1.21 tripwire string duper, MC-59471, was already patched by Mojang in 1.21.2 and does not exist in
+  26.3 or Horizon.)
+
+  SMP preset that disables item dupers while keeping TNT entity dupers enabled:
+
+  ```toml
+  [exploits]
+  disable_rail_duplication = true
+  disable_carpet_duplication = true
+  disable_gravity_block_duplication = true
+  ```
 - **Import.** `horizon-server init` in a folder with a `server.properties`, or `horizon-server import
   server.properties`, reads it with vanilla's own parser (`ServerProperties`). Keys with typed fields go into
   their sections; any other key that differs from vanilla's default goes into `[properties]`. Keys left at

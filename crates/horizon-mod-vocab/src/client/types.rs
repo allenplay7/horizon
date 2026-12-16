@@ -940,6 +940,47 @@ pub struct ScreenView<'a> {
     pub partial_tick: f32,
 }
 
+/// A built-in control on a screen reported to [`Hooks::screen_init_post_v2`].
+///
+/// Listeners receive the screen's built controls in registration order and may
+/// remove entries from `event.children` so the screen neither draws nor clicks
+/// them until it initializes again (mode change, screen reopen, or resize).
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, horizon_mod_api_macros::Wire)]
+pub struct ScreenChild {
+    /// Stable identifier of the control on this screen (for example
+    /// `"singleplayer"`, `"options"`, `"quit-game"`,
+    /// `"not-affiliated-with-mojang-or-microsoft"` on the title screen, or
+    /// `"back-to-game"`, `"options"`, `"save-and-quit-to-title"` on the pause
+    /// screen).
+    pub id: String,
+    /// Translation key labelling the control (for example `"menu.singleplayer"`,
+    /// `"menu.options"`, `"horizon.title.not_affiliated"`), or its plain label
+    /// when it has no single translation key.
+    pub label: String,
+    /// The control's bounding box in GUI pixels: `[x, y, width, height]`.
+    pub bounds: [f32; 4],
+    /// Whether the control is currently active (clickable).
+    pub active: bool,
+}
+
+impl ScreenChild {
+    /// Constructs a screen child entry.
+    pub fn new(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        bounds: [f32; 4],
+        active: bool,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            bounds,
+            active,
+        }
+    }
+}
+
 /// Mouse input about to be handled by a container screen.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, horizon_mod_api_macros::Wire)]
@@ -1008,43 +1049,6 @@ pub struct Minimap {
     pub round: bool,
 }
 
-/// A mod block's screen over its menu (`screen`): its size, where
-/// each of the container's slots is (`Slot.x`, `Slot.y`; none hides the
-/// slot, and so do slots past the list; the server's menu does not have a
-/// hidden slot either, so clicks and shift-clicks skip it), and the player inventory's first
-/// row (vanilla's is 84; the hotbar is 58 below it) and left column, from
-/// its top left.
-#[derive(Clone, Debug, Default, PartialEq)]
-// exhaustive: mods build it with a literal and the game reads every field
-#[derive(horizon_mod_api_macros::Wire)]
-pub struct Screen {
-    /// Vanilla's container screens are 176 wide.
-    pub width: f32,
-    /// The screen's height in GUI pixels; vanilla's is 166.
-    pub height: f32,
-    /// Each menu slot's top-left (x, y), or `None` to hide it.
-    pub slots: Vec<Option<[f32; 2]>>,
-    /// The y of the player inventory's first row; vanilla's is 84.
-    pub inventory_y: f32,
-    /// The inventory's left column (vanilla's is 8).
-    pub inventory_x: f32,
-    /// The mod draws the title and the "Inventory" label itself
-    /// (`screen_draw`); Horizon leaves them out.
-    pub own_labels: bool,
-    /// The mod draws its own background (`screen_draw`), so Horizon
-    /// leaves out the plain panel and the slot frames.
-    pub own_background: bool,
-    /// The registered recipe book hosted beside this menu. Its declarations must
-    /// target this menu; no panel is enabled until authoritative settings arrive.
-    /// Leaving this unset keeps the screen without a recipe book.
-    pub recipe_book: Option<crate::RecipeBookTypeKey>,
-    /// Optional 20 × 18 recipe-book toggle position relative to this menu.
-    /// The screen author reserves this area, as vanilla screen templates do.
-    /// Without an anchor the engine uses an external gutter; if none fits,
-    /// the book is refused with a diagnostic while the menu remains usable.
-    pub recipe_book_toggle: Option<[f32; 2]>,
-}
-
 /// An item the panel shows (`panel_items`): its id
 /// (`minecraft:diamond`), a count (1 draws none) and its components beyond
 /// the item's own, in vanilla's item syntax, or "".
@@ -1111,16 +1115,20 @@ pub enum PanelEvent {
         /// The item the pointer was on.
         stack: Stack,
     },
-    /// A click on a slot of a recipe the panel shows: the recipe's index in
-    /// `panel_recipes`' list and the slot's in it (the results come after
-    /// the slots), and the stack it showed then.
+    /// A click on a slot or extra well of a recipe the panel shows: the
+    /// recipe's index in `panel_recipes`' list, the slot's index in it
+    /// (kept `slots`, then kept `results`, then kept `extra_inputs`, then
+    /// kept `extra_outputs`), and the stack it showed then (`Some` for item
+    /// slots, results, and resolved `WellIcon::Item` extra wells; `None`
+    /// for non-item extra wells).
     SlotClicked {
         /// The recipe's index in the panel's list.
         recipe: u32,
-        /// The slot's index in the recipe; results come after the slots.
+        /// The slot's index in the recipe; kept `slots`, then kept `results`,
+        /// then kept `extra_inputs`, then kept `extra_outputs`.
         slot: u32,
-        /// The stack the slot showed then.
-        stack: Stack,
+        /// The stack the slot showed then, or `None` for non-item extra wells.
+        stack: Option<Stack>,
         /// Whether it was a right click.
         right: bool,
     },
@@ -1135,97 +1143,7 @@ pub enum PanelEvent {
     Tab(u32),
 }
 
-/// How the panel lays out a recipe of `panel_recipes`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-// exhaustive: a closed set the game draws, matched without a wildcard
-#[derive(horizon_mod_api_macros::Wire)]
-pub enum RecipeLayout {
-    /// A crafting grid of `width` x `height` slots, an arrow and the result.
-    Grid,
-    /// One input over a flame, an arrow and the result (furnaces, smokers,
-    /// campfires).
-    Cooking,
-    /// One input, an arrow and the result (the stonecutter).
-    Single,
-    /// Template, base and addition, an arrow and the result.
-    Smithing,
-    /// A potion and an ingredient, an arrow and the result.
-    Brewing,
-}
-
-/// One result of a recipe the panel shows (`panel_recipes`): a slot cycling
-/// through `stacks`, one a second, and the chance in percent the recipe gives
-/// it (`Some(25.0)` draws "25%"); `None` gives it every time.
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
-pub struct RecipeResult {
-    /// The stacks the slot cycles through, at most 64.
-    pub stacks: Vec<Stack>,
-    /// The chance in percent, 0 to 100; `None` for every time.
-    pub chance: Option<f32>,
-}
-
-impl RecipeResult {
-    /// A result slot cycling through `stacks`, given every time.
-    pub fn new(stacks: Vec<Stack>) -> Self {
-        Self {
-            stacks,
-            chance: None,
-        }
-    }
-}
-
-/// A recipe the panel shows (`panel_recipes`), laid out by the game with its
-/// own slots, arrow and buttons. Each slot, and each result, cycles through
-/// its stacks, one a second; an empty slot shows nothing.
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-#[derive(horizon_mod_api_macros::Wire)]
-pub struct RecipeView {
-    /// How the recipe is drawn.
-    pub layout: RecipeLayout,
-    /// The grid's size (`Grid` only), 1 to 3 each; slots past it continue in
-    /// rows under it, 27 in all.
-    pub width: u32,
-    /// The grid's height, as `width`.
-    pub height: u32,
-    /// Each slot's stacks, at most 64 each: a grid's row by row, else the
-    /// layout's inputs in order (`Smithing`: template, base, addition).
-    pub slots: Vec<Vec<Stack>>,
-    /// Up to four, left to right after the arrow.
-    pub results: Vec<RecipeResult>,
-    /// Fluids the recipe takes, `amount` in millibuckets, each in a well with
-    /// its amount under it; at most eight. A well shows the fluid's client
-    /// look (`data/<mod>/horizon/fluid/`: sprite and tint), a flat square of
-    /// vanilla's colour for water and lava, and else grey.
-    pub fluid_inputs: Vec<FluidStack>,
-    /// Fluids the recipe gives, as `fluid_inputs`.
-    pub fluid_outputs: Vec<FluidStack>,
-    /// A short line under the recipe (a cooking time), or "".
-    pub note: String,
-    /// The action button beside it (a viewer's "+"), heard as
-    /// `PanelEvent::Action`: none, enabled (`Some(true)`) or shown greyed.
-    pub action: Option<bool>,
-}
-
-impl RecipeView {
-    /// A recipe of `layout` with these slots and results, in a 1 x 1 grid,
-    /// with no fluids, note or action button: set those fields after.
-    pub fn new(layout: RecipeLayout, slots: Vec<Vec<Stack>>, results: Vec<RecipeResult>) -> Self {
-        Self {
-            layout,
-            width: 1,
-            height: 1,
-            slots,
-            results,
-            fluid_inputs: Vec::new(),
-            fluid_outputs: Vec::new(),
-            note: String::new(),
-            action: None,
-        }
-    }
-}
+pub use super::recipe_view::{RecipeLayout, RecipeResult, RecipeView, RecipeWell, WellIcon};
 
 /// A native mod's `controller_move` answer for one local player tick.
 // no wire: native-only controller input hook.

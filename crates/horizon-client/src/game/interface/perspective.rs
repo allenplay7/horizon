@@ -793,11 +793,18 @@ impl Game<'_> {
         Some(RiddenBody::Living(m.body_yaw))
     }
     /// `Entity.setOldRot` after a server sets the player's rotation
-    /// (`handleRotatePlayer`): the model's head snaps to it instead of easing
-    /// in over the next tick.
-    pub(super) fn snap_player_model_pitch(&mut self) {
-        let pitch = self.pitch;
+    /// (`handleRotatePlayer`): the model's yaw snaps to it instead of easing
+    /// in over the next tick (`absSnapRotationTo` snaps both old rotations).
+    /// The head yaw is not touched: vanilla never writes `yHeadRot`/
+    /// `yHeadRotO` there (`Player.aiStep` sets `yHeadRot` on the next tick),
+    /// so the head eases into the new yaw over that tick, as
+    /// `tick_player_model`'s copy does here. The body's own yaw is not the
+    /// player's `yRot` and still eases in `tick_player_model`.
+    pub(super) fn snap_player_model_rotation(&mut self) {
+        let (yaw, pitch) = (self.yaw, self.pitch);
         if let Some(m) = self.player_model.as_mut() {
+            m.previous_yaw = yaw;
+            m.yaw = yaw;
             m.previous_head_pitch = pitch;
             m.head_pitch = pitch;
         }
@@ -805,7 +812,11 @@ impl Game<'_> {
     /// `LevelExtractor`'s skip of the camera entity: the body shows for
     /// detached views, sleepers and Horizon's free camera.
     pub(super) fn own_body_in_view(&self) -> bool {
-        body_visible_in_view(self.view.detached, self.sleeping.is_some(), self.studio.flying())
+        body_visible_in_view(
+            self.view.detached,
+            self.sleeping.is_some(),
+            self.studio.flying(),
+        )
     }
     /// Whether the player's own model shows in the world view (its body or,
     /// while invisible, only its armour and held items).
@@ -905,6 +916,7 @@ impl Game<'_> {
         // What it wears and holds as a mod's `render_worn_equipment` lets it be drawn: its
         // armour, wings, held and head items read it; the screens' previews don't.
         let _equipment = self.mod_render_equipment(m, true, alpha as f32);
+        let _model_posed = self.mod_model_posed_scope(true);
         // The mods' layers' posed parts, kept from the draw below while they want them.
         let mut parts = None;
         let layers = if shows(Layer::CustomLayers) {
@@ -1085,6 +1097,7 @@ impl Game<'_> {
         // visibility hides body parts, leaving the head and its layers.
         let body = self.own_body_visible() || self.spectator();
         let (data, armour) = (self.res.mob_data(), self.player_armor_layers());
+        let _model_posed = self.mod_model_posed_scope(true);
         // A screen preview: custom entity model animations see is_in_gui = 1.
         horizon_client::mobs::cem_anim::in_gui(|| {
             let light = 240 | 240 << 8;
@@ -1238,7 +1251,7 @@ impl Game<'_> {
             angles: m.extra.elytra.angles(partial),
             crouching: m.extra.crouching,
         };
-        self.worn_wings_geometry(chest, stack, wearer, base, light, out);
+        self.worn_wings_geometry(m, partial, chest, stack, wearer, base, light, out);
     }
     /// `HumanoidMobRenderer` adds a `WingsLayer`: a zombie, husk, drowned,
     /// zombie villager, skeleton, stray, wither skeleton, bogged, parched,
@@ -1269,12 +1282,23 @@ impl Game<'_> {
             angles: horizon_client::mobs::ElytraAnimation::RESTING,
             crouching: false,
         };
-        self.worn_wings_geometry(Some(&*stack.item), Some(&stack), wearer, base, light, out);
+        self.worn_wings_geometry(
+            m,
+            partial,
+            Some(&*stack.item),
+            Some(&stack),
+            wearer,
+            base,
+            light,
+            out,
+        );
     }
     /// `WingsLayer` for any wearer, as a mod's `render_worn_equipment` lets it draw:
     /// hidden, without its glint, or tinted.
     fn worn_wings_geometry(
         &self,
+        mob: &Mob,
+        partial: f32,
         chest: Option<&str>,
         stack: Option<&horizon_client::items::ItemStack>,
         wearer: Wearer<'_>,
@@ -1298,6 +1322,8 @@ impl Game<'_> {
         };
         let start = out.len();
         self.wings_geometry(
+            Some(mob),
+            partial,
             chest,
             stack,
             wearer.cape,
@@ -1332,6 +1358,8 @@ impl Game<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn wings_geometry(
         &self,
+        mob: Option<&Mob>,
+        partial: f32,
         chest: Option<&str>,
         stack: Option<&horizon_client::items::ItemStack>,
         cape: Option<&str>,
@@ -1388,10 +1416,49 @@ impl Game<'_> {
             }
             p
         };
+        // The elytra is an equipment model posed by this path alone: when a mod
+        // listens, pose it into a `Poses`, let `living_model_posed` edit it, and
+        // draw both the base and emissive passes from the accepted poses. With
+        // no listener (or no living wearer) nothing is built.
+        let mut edited = None;
+        if let Some(mob) = mob
+            && mod_api::__private::listened(mod_api::HookId::LivingModelPosed)
+        {
+            let mut poses = horizon_client::mobs::anim::Poses::new(model);
+            fn apply(
+                part: &horizon_client::mobs::Part,
+                poses: &mut horizon_client::mobs::anim::Poses,
+                pose: &dyn Fn(&horizon_client::mobs::Part) -> [f32; 9],
+            ) {
+                poses.get(&part.name).copy_from_slice(&pose(part));
+                for child in &part.children {
+                    apply(child, poses, pose);
+                }
+            }
+            apply(model, &mut poses, &pose);
+            horizon_client::mobs::render::fire_living_model_posed(
+                mob,
+                partial,
+                if baby {
+                    "elytra_baby#main"
+                } else {
+                    "elytra#main"
+                },
+                model,
+                &mut poses,
+            );
+            edited = Some(poses);
+        }
+        let draw_pose = |part: &horizon_client::mobs::Part| {
+            edited
+                .as_ref()
+                .and_then(|poses| poses.pose_of(&part.name))
+                .unwrap_or_else(|| pose(part))
+        };
         horizon_client::mobs::render_model(
             model,
             base,
-            &pose,
+            &draw_pose,
             [rect.u0, rect.v0, rect.u1, rect.v1],
             light,
             overlay,
@@ -1418,7 +1485,7 @@ impl Game<'_> {
             horizon_client::mobs::render_model(
                 model,
                 base,
-                &pose,
+                &draw_pose,
                 [g.u0, g.v0, g.u1, g.v1],
                 horizon_client::mobs::render::FULL_BRIGHT,
                 0,

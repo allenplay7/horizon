@@ -37,6 +37,7 @@ impl Game<'_> {
             // leave each hand's turn to its item: a crossbow aimed at it shoots.
             let is_painting = self.paintings.iter().any(|p| p.id as i32 == hit.id);
             let is_tnt = self.tnts.iter().any(|t| t.id as i32 == hit.id);
+            let is_falling = self.falling.iter().any(|f| f.id as i32 == hit.id);
             let held = self.with_hand(hand, |g| g.held().cloned());
             let frame_passes = self
                 .item_frames
@@ -82,6 +83,7 @@ impl Game<'_> {
                         .any(|m| m.extra.mount.is_some_and(|r| r as i32 == hit.id)));
             let passes = is_painting
                 || is_tnt
+                || is_falling
                 || frame_passes.unwrap_or(false)
                 || boat_passes
                 || cart_passes
@@ -510,11 +512,9 @@ impl Game<'_> {
                 // and the click ends.
                 self.with_hand(hand, Game::swing_arm);
                 return true;
-            } else if let Some(stack) = held
-                .as_ref()
-                .filter(|_| item_used)
-                .filter(|s| s.item.ends_with("_spawn_egg"))
-            {
+            } else if let Some(stack) = held.as_ref().filter(|_| item_used).filter(|s| {
+                horizon_client::block_entity_item::is_spawn_egg(s, world_items!(self).get(&s.item))
+            }) {
                 // SpawnEggItem.useOn on a client level: FAIL for a mob that
                 // cannot spawn (the click ends, no swing), else SUCCESS (swing).
                 // Either way no UseItem follows, so the server does not spawn

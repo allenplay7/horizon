@@ -9,13 +9,36 @@ impl Game<'_> {
     pub(super) fn draw_item(&self, batch: &mut HudBatch, stack: &ItemStack, x: f32, y: f32) {
         // `GuiGraphicsExtractor.item`: the resolved item model (tints, foil and
         // special renderers included), then the decorations.
-        self.draw_item_model(batch, stack, x, y);
+        self.draw_item_icon(batch, stack, x, y, -1, false);
         self.draw_item_decorations(batch, stack, x, y, None);
+    }
+    /// The icon of `stack` at (x, y): the resolved item model, unless an `item_icon_draw`
+    /// listener cancels it and draws its own. `slot` is the container screen slot the icon
+    /// is drawn for, `-1` for none; `carried` marks the stack on the cursor.
+    pub(in crate::game) fn draw_item_icon(
+        &self,
+        batch: &mut HudBatch,
+        stack: &ItemStack,
+        x: f32,
+        y: f32,
+        slot: i32,
+        carried: bool,
+    ) {
+        let mut canceled = false;
+        if mod_api::__private::listened(mod_api::HookId::ItemIconDraw) {
+            self.native_item_icon_draw(stack, [x, y], slot, carried, batch, &mut canceled);
+        }
+        if !canceled {
+            self.draw_item_model(batch, stack, x, y);
+        }
     }
     /// `extractSlot` of slot `slot` holding `stack` at (x, y): during a quick
     /// craft drag a dragged slot shows what it would hold over a white
     /// highlight (its count yellow when the slot caps it), and hides while
-    /// it is the drag's only slot.
+    /// it is the drag's only slot. The mod screen's empty-slot icon shows
+    /// only when nothing displays in the slot and the slot itself is empty:
+    /// a preview of zero items still shows it, a filled slot hidden by the
+    /// drag does not.
     pub(super) fn draw_slot_item(
         &self,
         batch: &mut HudBatch,
@@ -26,8 +49,8 @@ impl Game<'_> {
         y: f32,
     ) {
         let carried;
-        let (stack, capped) = match drag.and_then(|d| d.slots.get(&slot)) {
-            Some(None) => return,
+        let (shown, capped) = match drag.and_then(|d| d.slots.get(&slot)) {
+            Some(None | Some((0, _))) => (None, false),
             Some(Some((count, capped))) => {
                 batch.fill(&self.gui.atlas, x, y, 16.0, 16.0, rgba(255, 255, 255, 128));
                 carried = self
@@ -38,10 +61,14 @@ impl Game<'_> {
             }
             None => (stack.as_ref(), false),
         };
-        if let Some(stack) = stack {
-            self.draw_item_model(batch, stack, x, y);
+        if let Some(stack) = shown {
+            self.draw_item_icon(batch, stack, x, y, i32::try_from(slot).unwrap_or(-1), false);
             let text = capped.then(|| format!("\u{a7}e{}", stack.count));
             self.draw_item_decorations(batch, stack, x, y, text);
+        } else if stack.is_none()
+            && let Some(icon) = self.native_screen_slot_icon(slot)
+        {
+            batch.sprite_scaled(&self.gui.atlas, icon, x, y, 16.0, 16.0, u32::MAX);
         }
     }
     /// `extractCarriedItem`: the carried stack at the cursor, showing what a
@@ -56,7 +83,9 @@ impl Game<'_> {
             }
             stack.count = left;
         }
-        self.draw_item(batch, &stack, self.cursor.0 - 8.0, self.cursor.1 - 8.0);
+        let (x, y) = (self.cursor.0 - 8.0, self.cursor.1 - 8.0);
+        self.draw_item_icon(batch, &stack, x, y, -1, true);
+        self.draw_item_decorations(batch, &stack, x, y, None);
     }
     /// The quick craft drag in progress, as the menu engine previews it.
     pub(super) fn drag_view(&mut self) -> Option<DragView> {
@@ -169,10 +198,14 @@ impl Game<'_> {
         let x = x + self.recipe_book_shift(batch.width) - self.screen_room_shift(batch);
         (x, y)
     }
-    /// InventoryMenu / CraftingMenu slot layouts.
+    /// InventoryMenu / CraftingMenu slot layouts, where a mod moved a slot
+    /// (`set_screen_slot`) there.
     pub(super) fn slot_position(&self, i: usize) -> (f32, f32) {
         #[cfg(test)]
         SLOT_POSITIONS.with(|count| count.set(count.get() + 1));
+        if let Some(Some(moved)) = self.moved_slot(i) {
+            return moved;
+        }
         if self.creative_inventory_open()
             && let Some(position) = Creative::inventory_slot_position(i)
         {
@@ -641,9 +674,14 @@ impl Game<'_> {
             .and_then(|k| self.world.block_entities.get(&k))
     }
     /// How many slots `slots` lists, counted without building the list: the
-    /// screen render hook asks once a frame and must not allocate. Same
-    /// branches in the same order, so the two stay in step.
+    /// screen render hook asks once a frame and must not allocate.
     pub(super) fn slot_count(&self) -> usize {
+        self.layout_slot_count()
+            .saturating_sub(self.hidden_screen_slots())
+    }
+    /// How many slots `layout_slots` lists. Same branches in the same order,
+    /// so the two stay in step.
+    fn layout_slot_count(&self) -> usize {
         if self.creative_inventory_open() {
             return Creative::inventory_slots().count();
         }
@@ -703,8 +741,17 @@ impl Game<'_> {
         };
         inventory + container
     }
-    /// 300.. are the open container's slots.
+    /// 300.. are the open container's slots; one a mod hid
+    /// (`set_screen_slot`) is not listed.
     pub(super) fn slots(&self) -> Vec<usize> {
+        let mut slots = self.layout_slots();
+        if self.hidden_screen_slots() > 0 {
+            slots.retain(|&slot| !self.screen_slot_hidden(slot));
+        }
+        slots
+    }
+    /// The slots the open screen's own layout shows.
+    fn layout_slots(&self) -> Vec<usize> {
         if self.creative_inventory_open() {
             return Creative::inventory_slots().collect();
         }

@@ -94,6 +94,8 @@ pub(super) struct Pads {
     /// A key or mouse button was pressed in play since the pad was last touched: the keyboard and
     /// mouse have it, though only moving the mouse takes the pad out of use.
     pub(super) keyboard_took_over: bool,
+    /// What the last press while playing came from: the pad splitscreen, turned on, leaves to P1.
+    pub(super) played: Played<PadId>,
     pub(super) style: GlyphStyle,
     /// The controller driving this player, or else the first one its own reader sees.
     pub(super) device: Option<Device>,
@@ -121,6 +123,10 @@ pub(super) struct Pads {
     /// The furthest each stick leant (left, right) between the last two polls, from the pad's
     /// own events: a flick out and back between two frames still reaches the radial menu.
     peaks: [[f32; 2]; 2],
+    /// What the pad's events passed through since the last poll, from its own reader or
+    /// splitscreen's router, and the tap kept from it.
+    seen: gamepad::Seen,
+    taps_kept: gamepad::Taps,
     /// With Either selecting: the stick that last leant past its select tilt (0 left, 1 right),
     /// and whether each was past it at the last poll.
     radial_either: Option<usize>,
@@ -221,6 +227,33 @@ pub(in crate::game) enum PadEvent {
     Back(PadId),
 }
 
+/// What the last press while playing (no screen open) came from. Menu clicks and keys, held keys
+/// repeating, sticks and presses the game doesn't get (another window's) don't count.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum Played<Id> {
+    #[default]
+    KeyboardMouse,
+    /// Which pad; none for the virtual one.
+    Pad(Option<Id>),
+}
+
+impl<Id: Copy + Eq> Played<Id> {
+    /// The pad that plays, whichever was touched since.
+    pub(super) fn pad(self) -> Option<Id> {
+        match self {
+            Played::KeyboardMouse => None,
+            Played::Pad(id) => id,
+        }
+    }
+
+    /// `id` disconnected: back under that id, it may be another.
+    pub(super) fn gone(&mut self, id: Id) {
+        if self.pad() == Some(id) {
+            *self = Played::Pad(None);
+        }
+    }
+}
+
 /// A build without the `controllers` feature (the server build, which must not need libudev): no
 /// hardware pads, only `horizon-ctl pad`'s virtual one.
 #[cfg(not(feature = "controllers"))]
@@ -234,14 +267,19 @@ mod hardware {
             PadState::default()
         }
         pub(in crate::game) fn release_hardware(&mut self) {}
+        pub(super) fn active(&self) -> Option<PadId> {
+            None
+        }
     }
 
     pub(in crate::game) type PadId = usize;
     #[derive(Default)]
     pub(in crate::game) struct PadRouter {}
     impl PadRouter {
-        pub(in crate::game) fn adopt(&mut self, _: &mut Pads) {}
-        pub(in crate::game) fn hand_back(&mut self, _: &mut Pads) {}
+        pub(in crate::game) fn adopt(&mut self, _: &mut Pads) -> Option<PadId> {
+            None
+        }
+        pub(in crate::game) fn hand_back(&mut self, _: &mut Pads, _: Option<PadId>) {}
         pub(in crate::game) fn events(&mut self) -> Vec<super::PadEvent> {
             Vec::new()
         }
@@ -262,9 +300,6 @@ mod hardware {
         ) {
         }
         pub(in crate::game) fn report_status(&self, _: &mut Pads, _: Option<PadId>) {}
-        pub(in crate::game) fn connected(&self, _: PadId) -> bool {
-            false
-        }
         pub(in crate::game) fn uuid(&self, _: PadId) -> [u8; 16] {
             [0; 16]
         }
@@ -273,6 +308,9 @@ mod hardware {
         }
         pub(in crate::game) fn peaks(&self, _: PadId) -> [[f32; 2]; 2] {
             [[0.0; 2]; 2]
+        }
+        pub(in crate::game) fn seen(&self, _: PadId) -> horizon_client::gamepad::Seen {
+            Default::default()
         }
         pub(in crate::game) fn name(&self, _: PadId) -> String {
             String::new()
@@ -314,21 +352,32 @@ impl Pads {
     }
     /// Splitscreen: this player's pad state, from `source`. Another pad, or
     /// none: the old one's A going away isn't a release.
-    /// `peaks`: the furthest its sticks leant since the last feed (`Pads::peaks`).
+    /// `peaks`: the furthest its sticks leant since the last feed (`Pads::peaks`); `seen`: what
+    /// its events passed through since then (`Pads::seen`).
     pub(super) fn feed_from(
         &mut self,
         source: Option<PadId>,
         state: PadState,
         peaks: [[f32; 2]; 2],
+        seen: gamepad::Seen,
     ) {
         self.peaks = peaks;
+        self.seen = seen;
         if self.feed_source != source {
             self.feed_source = source;
+            self.seen = gamepad::Seen::broken();
             self.menu.armed = None;
             self.radial.cancel();
             self.menu.stop_craft();
         }
         self.feed = Some(state);
+    }
+    /// The pad the last poll's state came from: splitscreen's for this player, else its own.
+    fn source(&self) -> Option<PadId> {
+        match self.feed {
+            Some(_) => self.feed_source,
+            None => self.active(),
+        }
     }
     /// The device the controller settings name: a real one, else `horizon-ctl`'s virtual pad.
     pub(super) fn device_or_virtual(&self) -> Option<Device> {
@@ -418,6 +467,7 @@ impl Game<'_> {
                 .radial_look
                 .observe(None, std::time::Instant::now());
             self.pad.state = PadState::default();
+            self.pad.taps_kept.reset();
             self.pad.in_use = false;
             // The keyboard's menu focus follows its widget all the same.
             if !self.loading_overlay_preview_active() {
@@ -430,9 +480,20 @@ impl Game<'_> {
             // their keys and mouse: a read makes a newly touched pad the active one, which lets
             // go of the run's A held in a menu. A held button lets go as the run starts and is
             // held again after it.
-            _ if self.scripted_run() => PadState::default(),
-            Some(state) => state,
-            None => self.pad.read(),
+            _ if self.scripted_run() => None,
+            Some(state) => Some(state),
+            None => Some(self.pad.read()),
+        };
+        // With a tap that began and ended since the last poll. One from a time the pad wasn't
+        // read is none.
+        let threshold = self.settings.controller.trigger_threshold;
+        let seen = std::mem::take(&mut self.pad.seen);
+        let hardware = match hardware {
+            Some(live) => self.pad.taps_kept.read(&seen, &live, threshold),
+            None => {
+                self.pad.taps_kept.reset();
+                PadState::default()
+            }
         };
         // A Nintendo pad going by its letters is read that way: its own, or the one
         // splitscreen's router feeds this player.
@@ -444,6 +505,7 @@ impl Game<'_> {
         // A person's pad, for `input-log` and the repro recording; the virtual
         // pad is an agent's `pad` line and is recorded as that.
         let hardware_edges = self.pad.hardware_edges(hardware);
+        let physical_press = hardware_edges.iter().any(|(_, down)| *down);
         for (button, down) in hardware_edges {
             self.note_input(
                 super::input_trace::InputOrigin::User,
@@ -462,7 +524,6 @@ impl Game<'_> {
         for button in std::mem::take(&mut self.pad.taps) {
             self.pad.injected.set(button, false);
         }
-        let threshold = self.settings.controller.trigger_threshold;
         if self.loading_overlay_preview_active() {
             self.pad.state = state;
             self.pad_cancel_inputs(event_loop);
@@ -495,6 +556,13 @@ impl Game<'_> {
             }
         }
         let edges = self.pad.edges.update(&state, threshold);
+        if edges.iter().any(|(_, down)| *down) && self.pad_focused() {
+            // The pad gets the press only when a physical button went down this poll: a
+            // virtual stick merely tilted beside it must not lose the pad, and a virtual
+            // button (no physical edge) must not claim it.
+            let pad = self.pad.source().filter(|_| physical_press);
+            self.pressed_in_play(Played::Pad(pad));
+        }
         if activity && self.pad_focused() {
             self.last_input = Instant::now();
             self.pad.in_use = true;
@@ -673,7 +741,11 @@ impl Game<'_> {
             if down {
                 return Ok(());
             }
-        } else if button == Button::Start {
+        } else if button == Button::Start
+            && self.settings.controller.actions_of(button).is_empty()
+        {
+            // Start is the menu key only while nothing is bound to it: a player
+            // who remaps it to an action gets that action during play.
             return if down { self.pad_back() } else { Ok(()) };
         }
         // Releases always reach the mappings, so nothing stays held when a
@@ -1093,6 +1165,7 @@ impl Game<'_> {
                     "notice": self.split_hud.notice.showing().map(|(title, body)| {
                         json!({ "title": title, "body": body })
                     }),
+                    "prompt": self.split_hud.asks(),
                     "menu": self.pad_menu_status(),
                     "radial": self.pad_radial_status(),
                     "guide": self.pad_guide_status(),

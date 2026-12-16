@@ -153,6 +153,9 @@ impl Game<'_> {
         let reach: f64 = self.entity_reach;
         let mut best: Option<(usize, f64, [f64; 3])> = None;
         for (i, c) in self.cushions.iter().enumerate() {
+            if self.same_camera_vehicle_chain(c.id) {
+                continue;
+            }
             let Some(d) = ray_box(eye, dir, reach, aabb(c.bounds())) else {
                 continue;
             };
@@ -283,16 +286,19 @@ impl Game<'_> {
             // `EntityType.createDefaultStackConfig`: `Entity.applyImplicitComponents`
             // copies the stack's `CUSTOM_NAME` onto the placed cushion.
             custom_name: stack.data().and_then(|d| d.custom_name.clone()),
+            size_answer: None,
         };
         // `createDefaultStackConfig`'s other half: the stack's `custom_data`
         // and its `entity_data` merged over the cushion (`TypedEntityData.loadInto`),
         // so a command/datapack cushion's `minecraft:entity_data` (a `CustomName`,
         // a `color`, `Tags`...) is kept on the placed cushion, as for frames.
         let own = horizon_client::entity_nbt::cushion_to_nbt(&cushion, [0; 4], None);
-        let mut raw = horizon_client::block_entity_item::stack_configured_entity(
+        let mut raw = horizon_client::block_entity_item::stack_configured_entity_by(
             stack,
+            world_items!(self).get(&stack.item),
             "minecraft:cushion",
             &own,
+            false,
         );
         if let Some(loaded) = horizon_client::entity_nbt::cushion_from_nbt(&raw, id) {
             cushion = loaded;
@@ -411,6 +417,10 @@ impl Game<'_> {
         if !self.before_block(d) || self.mob_hit().is_some_and(|m| m.1 < d) {
             return false;
         }
+        self.strike_cushion(i)
+    }
+
+    pub(super) fn strike_cushion(&mut self, i: usize) -> bool {
         // BlockAttachedEntity.skipAttackInteraction: where `mayInteract`
         // refuses (spawn protection, the world border) the attack goes no
         // further, not even to onAttack.
@@ -544,6 +554,7 @@ impl Game<'_> {
 
     /// `BlockAttachedEntity.tick`: survive and burn checks after the post-increment reaches 100.
     pub(super) fn tick_cushions(&mut self) {
+        self.native_cushion_sizes();
         let ticking = self.entity_ticking_area();
         let mut i = 0;
         while i < self.cushions.len() {
@@ -850,6 +861,7 @@ mod tests {
             color: 1,
             check_interval: 0,
             custom_name: Some(Tag::String("Seat".into())),
+            size_answer: None,
         };
         let stack = c.item_stack_with_data();
         assert_eq!(&*stack.item, "minecraft:orange_cushion");

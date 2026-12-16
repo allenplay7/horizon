@@ -20,6 +20,12 @@ impl Game<'_> {
         scratch: &mut TickScratch,
     ) -> Result<Option<usize>> {
         let mut laps = horizon_client::spans::laps();
+        // An aliased level's ticks are kept at their stored positions. The alias is given at level
+        // open; this only catches a world whose alias was swapped since (a test's).
+        if !self.block_ticks.alias().same(self.world.chunks.alias()) {
+            self.block_ticks
+                .set_alias(self.world.chunks.alias().clone());
+        }
         // ServerChunkCache.tick: the tickets that time out.
         let world = &self.world;
         self.tickets
@@ -95,10 +101,11 @@ impl Game<'_> {
                 [p.position.x, p.position.y, p.position.z],
                 p.ground.on_ground,
                 f64::from(p.dimensions.width) / 2.0,
+                self.own_entity_id() as u32,
             );
         }
-        for (at, on_ground) in self.lan_guest_feet() {
-            standing_feet(&mut scratch.standing, at, on_ground, 0.3);
+        for (at, on_ground, id) in self.lan_guest_feet() {
+            standing_feet(&mut scratch.standing, at, on_ground, 0.3, id);
         }
         {
             use entity::{Entity as _, entity_lists_of, for_each_entity};
@@ -119,6 +126,7 @@ impl Game<'_> {
                         [at.x, at.y, at.z],
                         e.on_ground(),
                         (b.max_position().x - b.min_position().x) / 2.0,
+                        e.id(),
                     );
                 }
             });
@@ -137,6 +145,7 @@ impl Game<'_> {
                         [at.x, at.y, at.z],
                         t.on_ground,
                         (b.max_position().x - b.min_position().x) / 2.0,
+                        t.id,
                     );
                 }
             }
@@ -144,7 +153,7 @@ impl Game<'_> {
         for c in &self.carts {
             let at = c.position;
             if entity_ticking(at.x.floor_i32(), at.z.floor_i32()) {
-                standing_feet(&mut scratch.standing, [at.x, at.y, at.z], c.on_ground, 0.49);
+                standing_feet(&mut scratch.standing, [at.x, at.y, at.z], c.on_ground, 0.49, c.id);
             }
         }
         let first_contact_drop = self.next_entity + 1;
@@ -243,8 +252,8 @@ impl Game<'_> {
                     break;
                 }
             }
-            for (pos, on_ground, feet_y) in scratch.standing.drain(..) {
-                b.entity_on_big_dripleaf(level, ticks, pos, on_ground, feet_y);
+            for (pos, on_ground, feet_y, entity) in scratch.standing.drain(..) {
+                b.entity_on_big_dripleaf(level, ticks, pos, on_ground, feet_y, entity);
             }
         });
         self.process_level_events()?;
@@ -315,7 +324,7 @@ impl Game<'_> {
                         let chunks = &level.world.chunks;
                         level.random_tick_sections.prepare_masks(
                             &scratch.ticking,
-                            |key| chunks.get(&key).cloned(),
+                            |key| chunks.get(&key),
                             level.facts,
                             &|id| b.random_tick_candidate(BlockStateId(id)),
                         );
@@ -323,6 +332,11 @@ impl Game<'_> {
                 }
                 horizon_client::spans::time("random_ticks", || {
                     for (x, z) in scratch.ticking.drain(..) {
+                        // The chunk's cached sections, out of the map for this
+                        // tick: asking it for the next section (below) is then
+                        // no map lookup, and no chunk fetch while no block has
+                        // changed anywhere (the world revision stands).
+                        let mut cursor = level.random_tick_sections.take_cursor((x, z));
                         // The last answer, asked from Y `from` at a world revision:
                         // the next ticking section. It stands for a later Y up to
                         // that section's until a block changes; the mask itself is
@@ -331,17 +345,28 @@ impl Game<'_> {
                         let pos = horizon_core::position::ChunkPos::new(x, z);
                         b.tick_chunk_random_masked(level, ticks, pos, |level, from| {
                             let revision = level.world.revision;
-                            let stands = last.as_ref().is_some_and(|(r, f, next_y)| {
-                                *r == revision && *f <= from && next_y.is_none_or(|y| from <= y)
-                            });
-                            if stands {
-                                return last.as_ref().and_then(|(_, _, next_y)| {
-                                    next_y.map(|y| (y, RandomTickMaskUpdate::Keep))
+                            if let Some((r, f, next_y)) = last
+                                && r == revision
+                            {
+                                if f <= from && next_y.is_none_or(|y| from <= y) {
+                                    return next_y
+                                        .map(|y| (y, RandomTickMaskUpdate::Keep));
+                                }
+                                // The next section up in a chunk no block has
+                                // changed in since it was read: the cursor's
+                                // sections and masks stand as they are.
+                                let next = cursor.next_masked_unchanged(
+                                    |id| b.random_tick_candidate(BlockStateId(id)),
+                                    from,
+                                );
+                                let next_y = next.as_ref().map(|(y, _)| *y);
+                                last = Some((revision, from, next_y));
+                                return next.map(|(y, mask)| {
+                                    (y, RandomTickMaskUpdate::Replace(Some(mask)))
                                 });
                             }
                             let next = level.world.chunks.get(&(x, z)).and_then(|chunk| {
-                                level.random_tick_sections.next_masked(
-                                    (x, z),
+                                cursor.next_masked(
                                     chunk,
                                     level.facts,
                                     |id| b.random_tick_candidate(BlockStateId(id)),
@@ -352,6 +377,7 @@ impl Game<'_> {
                             last = Some((revision, from, next_y));
                             next.map(|(y, mask)| (y, RandomTickMaskUpdate::Replace(Some(mask))))
                         });
+                        level.random_tick_sections.put_back((x, z), cursor);
                     }
                 });
             });
@@ -413,10 +439,14 @@ impl Game<'_> {
         if !self.tick_chunks.synchronize(&self.world.chunks) {
             return;
         }
-        // Move only the added keys out so registration can borrow all of Game.
+        // Move only the added/returned keys out so registration can borrow all of Game.
         let added = self.tick_chunks.take_added();
+        let returned = self.tick_chunks.take_returned();
         for &key in &added {
             self.register_chunk_ticks(key);
+        }
+        for &key in &returned {
+            self.register_returned_chunk_ticks(key);
         }
         for &key in self.tick_chunks.removed() {
             self.random_tick_sections.remove(&key);
@@ -431,11 +461,13 @@ impl Game<'_> {
             self.block_ticks
                 .moving_pistons
                 .retain(|(p, _)| (p.x >> 4, p.z >> 4) != key);
-            // Its inhabited time was saved with it (`attach_save_data`) and loads back with it
-            // (`register_chunk_ticks`); vanilla's lives in the chunk and goes with it too.
+            // Modified chunks already wrote inhabited time in `attach_save_data` and reload it in
+            // `register_chunk_ticks`; unmodified chunks drop unsaved increments, matching vanilla's
+            // `ChunkAccess.inhabitedTime` field lifetime.
             self.world.inhabited.remove(&key);
         }
         self.tick_chunks.recycle_added(added);
+        self.tick_chunks.recycle_returned(returned);
     }
 
     /// `ServerLevel.tick`: moving block entities push after entity travel.
@@ -597,21 +629,22 @@ impl Game<'_> {
 
 /// The blocks the feet layer of an entity centred at `at` and `w` wide is
 /// inside, with whether it stands on the ground and how high its feet are:
-/// what `BigDripleafBlock.canEntityTilt` reads. Vanilla's `checkInsideBlocks`
+/// what `BigDripleafBlock.canEntityTilt` reads, and its id `entity`. Vanilla's `checkInsideBlocks`
 /// sweeps the whole deflated box, but `canEntityTilt` needs the feet above the
 /// leaf's 0.6875 and a box starts at its feet, so only a leaf in the feet
 /// layer can pass it.
 pub(in crate::game) fn standing_feet(
-    out: &mut Vec<(BlockPos, bool, f64)>,
+    out: &mut Vec<(BlockPos, bool, f64, u32)>,
     at: [f64; 3],
     on_ground: bool,
     w: f64,
+    entity: u32,
 ) {
     let epsilon = f64::from(1.0e-5_f32);
     let y = (at[1] + epsilon).floor_i32();
     for x in (at[0] - w + epsilon).floor_i32()..=(at[0] + w - epsilon).floor_i32() {
         for z in (at[2] - w + epsilon).floor_i32()..=(at[2] + w - epsilon).floor_i32() {
-            out.push((BlockPos::new(x, y, z), on_ground, at[1]));
+            out.push((BlockPos::new(x, y, z), on_ground, at[1], entity));
         }
     }
 }

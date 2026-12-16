@@ -68,15 +68,22 @@ pub(super) fn set_up_surface(
     if caps.usages.contains(wgpu::TextureUsages::COPY_DST) {
         config.usage |= wgpu::TextureUsages::COPY_DST;
     }
+    // Never configure a mode the surface does not offer: on a surface
+    // with neither Mailbox nor Fifo that forced Fifo and failed the setup
+    // on this adapter (#21436).
     config.present_mode = keep_mode
         .filter(|mode| caps.present_modes.contains(mode))
-        .unwrap_or_else(|| {
-            if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-                wgpu::PresentMode::Mailbox
-            } else {
-                wgpu::PresentMode::Fifo
-            }
-        });
+        .or_else(|| {
+            [
+                wgpu::PresentMode::Mailbox,
+                wgpu::PresentMode::Fifo,
+                wgpu::PresentMode::Immediate,
+            ]
+            .into_iter()
+            .find(|mode| caps.present_modes.contains(mode))
+        })
+        .or_else(|| caps.present_modes.first().copied())
+        .unwrap_or(wgpu::PresentMode::Fifo);
     config.desired_maximum_frame_latency =
         super::output_apply::frame_latency(config.present_mode, direct_scanout);
     if log_step {
@@ -169,6 +176,7 @@ pub(super) struct Adapted {
 pub(super) struct DeviceNeeds {
     pub(super) layers: u32,
     pub(super) rays: bool,
+    pub(super) rays_forced: bool,
     pub(super) mesh_pipeline: crate::graphics::TerrainPipelineMode,
 }
 impl DeviceNeeds {
@@ -188,12 +196,11 @@ impl super::output::FrameRequest {
         ray_tracing: crate::graphics::RayTracingMode,
         mesh_pipeline: crate::graphics::TerrainPipelineMode,
     ) -> DeviceNeeds {
+        let sw = super::rt::query::switch_with(ray_tracing);
         DeviceNeeds {
             layers,
-            rays: super::rt::query::wanted(
-                super::rt::query::switch_with(ray_tracing),
-                self.ray_tracing,
-            ),
+            rays: super::rt::query::wanted(sw, self.ray_tracing),
+            rays_forced: sw == super::rt::query::Switch::On,
             mesh_pipeline,
         }
     }
@@ -230,7 +237,7 @@ pub(super) async fn open_adapter(
         | pack_timing::PassTiming::features(adapter)
         | cull::Cull::features(adapter)
         | oit::features(adapter)
-        | super::rt::query::features(adapter, needs.rays)
+        | super::rt::query::features(adapter, needs.rays, needs.rays_forced)
         | mesh_shader::features_for(adapter, needs.mesh_pipeline)
         | (adapter.features()
             & (wgpu::Features::INDIRECT_FIRST_INSTANCE
@@ -267,7 +274,10 @@ pub(super) async fn open_adapter(
     };
     #[cfg(not(target_os = "macos"))]
     let opened = match info.backend {
-        wgpu::Backend::Vulkan => horizon_hdr::open_vulkan_device(adapter, &desc),
+        wgpu::Backend::Vulkan => {
+            let extra = crate::render_slots::vulkan_device::collect_once().device_extensions();
+            horizon_hdr::vulkan_interop::open_vulkan_device_with_extensions(adapter, &desc, extra)
+        }
         _ => None,
     };
     #[cfg(target_os = "macos")]
@@ -280,6 +290,9 @@ pub(super) async fn open_adapter(
         Ok(opened) => opened,
         Err(e) => return Err(AdapterFailure::Failed(format!("{name} device: {e}"))),
     };
+    if info.backend == wgpu::Backend::Vulkan {
+        horizon_hdr::vulkan_interop::record_granted_from_device(&device);
+    }
     let device_lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let lost = device_lost.clone();
     device.set_device_lost_callback(move |reason, message| {

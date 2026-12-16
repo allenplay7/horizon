@@ -166,6 +166,8 @@ mod update;
 mod weather;
 
 #[cfg(test)]
+mod client_write_tests;
+#[cfg(test)]
 #[path = "tests/connections.rs"]
 mod connection_tests;
 #[cfg(test)]
@@ -285,6 +287,15 @@ pub fn register_sea_level(level: LevelKey, sea_level: i32) {
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .insert(level, sea_level);
+}
+
+/// Removes one level's registered sea level, as a runtime level is unpublished: a later
+/// open of the same id must not inherit the previous generator's sea level.
+pub fn remove_sea_level(level: LevelKey) {
+    SEA_LEVELS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&level);
 }
 
 /// The sea level a mod's level was registered with, if it has one.
@@ -552,6 +563,17 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn allow_block_burn(&self, _pos: BlockPos) -> bool {
         true
     }
+    /// Whether the big dripleaf `state` at `pos` may take `tilt` (`unstable` under an entity
+    /// standing on it, `full` from a projectile) because of the entity with id `entity`.
+    fn allow_big_dripleaf_tilt(
+        &self,
+        _pos: BlockPos,
+        _state: BlockStateId,
+        _tilt: &'static str,
+        _entity: u32,
+    ) -> bool {
+        true
+    }
     /// Select or cancel the feature a block is about to grow into; `None` when
     /// vanilla has none to place.
     fn block_grow_feature<'a>(
@@ -661,6 +683,16 @@ pub trait LevelAccess: BlockEntityNeighbors {
         _destroy: &[BlockPos],
     ) -> bool {
         true
+    }
+    /// Whether piston moves disable vanilla rail duplication (`server.toml` `[exploits]
+    /// disable_rail_duplication`). Defaults to `false` for 1:1 vanilla 26.3 parity.
+    fn disable_rail_duplication(&self) -> bool {
+        false
+    }
+    /// Whether piston moves disable vanilla carpet duplication (`server.toml` `[exploits]
+    /// disable_carpet_duplication`). Defaults to `false` for 1:1 vanilla 26.3 parity.
+    fn disable_carpet_duplication(&self) -> bool {
+        false
     }
     /// Observe the piston at `piston` having pushed the blocks `push` one step
     /// `direction` and destroyed `destroy`, at the end of
@@ -1069,6 +1101,14 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn increased_fire_burnout(&self, _pos: BlockPos) -> bool {
         false
     }
+    /// The `CREAKING_ACTIVE` environment attribute at `pos`
+    /// (`Level.environmentAttributes().getValue(CREAKING_ACTIVE, pos)`), sampled
+    /// through the dimension, biome and timeline layers. None when the level
+    /// samples no environment attributes: the caller then reads the built-in
+    /// day timeline's window.
+    fn creaking_active(&self, _pos: BlockPos) -> Option<bool> {
+        None
+    }
     /// `Level.isUnobstructed(state, pos, context)`: whether the state's
     /// collision shape at `pos` would intersect an entity.
     fn is_unobstructed(&self, _pos: BlockPos, _state: BlockStateId) -> bool {
@@ -1435,9 +1475,19 @@ pub fn raw_brightness<L: LevelAccess + ?Sized>(level: &L, pos: BlockPos, sky_dar
 }
 
 /// Access only the gameplay fields needed by level behaviour tables.
-/// Both the JSON fallback and the client's typed decoder implement this.
+/// Accepted sources include the shared gameplay decoder and the client's compact projection.
 pub trait GameplayStateSource {
     fn flag(&self, name: &str) -> bool;
+    /// Deferred loaders can keep the final bit layout through to the world load.
+    fn gameplay_flags(&self) -> u32 {
+        let mut flags = 0;
+        for (name, bit) in data::state_flags::GAMEPLAY {
+            if self.flag(name) {
+                flags |= bit;
+            }
+        }
+        flags
+    }
     fn unsigned(&self, name: &str) -> u64;
     fn number(&self, name: &str) -> f64;
     fn text(&self, name: &str) -> &str;
@@ -1680,6 +1730,19 @@ impl Behaviours {
     ) -> bool {
         self.sim(level, ticks)
             .destroy_block(pos, drop, flags::UPDATE_LIMIT)
+    }
+    /// `Level.destroyBlock(pos, dropResources, entity)`: [`Self::destroy_block`]
+    /// with an optional breaking entity attributed on the `minecraft:block_destroy` game event.
+    pub fn destroy_block_with_entity<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+        drop: bool,
+        has_entity: bool,
+    ) -> bool {
+        self.sim(level, ticks)
+            .destroy_block_with_entity(pos, drop, has_entity, flags::UPDATE_LIMIT)
     }
     /// `Block.dropResources(state, level, pos)`: the loot of `state` at `pos`, with what the
     /// block entity there copies into it, as `destroy_block` drops it (nothing under
@@ -2015,6 +2078,7 @@ impl Behaviours {
     }
     /// `BigDripleafBlock.entityInside` for an entity whose box is inside
     /// `pos`: whether it is on the ground and its feet's y (`canEntityTilt`).
+    /// `entity` is its id.
     pub fn entity_on_big_dripleaf<L: LevelAccess + ?Sized>(
         &self,
         level: &mut L,
@@ -2022,19 +2086,22 @@ impl Behaviours {
         pos: BlockPos,
         on_ground: bool,
         feet_y: f64,
+        entity: u32,
     ) {
         self.sim(level, ticks)
-            .big_dripleaf_entity_inside(pos, on_ground, feet_y);
+            .big_dripleaf_entity_inside(pos, on_ground, feet_y, entity);
     }
     /// `BigDripleafBlock.onProjectileHit`: true when a projectile hit a leaf.
-    /// Unlike entityInside, this tilts powered leaves too.
+    /// Unlike entityInside, this tilts powered leaves too. `projectile` is its id.
     pub fn big_dripleaf_projectile_hit<L: LevelAccess + ?Sized>(
         &self,
         level: &mut L,
         ticks: &mut Ticks,
         pos: BlockPos,
+        projectile: u32,
     ) -> bool {
-        self.sim(level, ticks).big_dripleaf_projectile_hit(pos)
+        self.sim(level, ticks)
+            .big_dripleaf_projectile_hit(pos, projectile)
     }
     /// `BellBlock.onProjectileHit` for a projectile that hit `face` of the
     /// block at `pos` at height `hit_y`. False when the block is not a bell

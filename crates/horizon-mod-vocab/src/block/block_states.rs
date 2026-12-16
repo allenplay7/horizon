@@ -3,8 +3,52 @@
 //! game's published tables; definitions are copied out and property values are borrowed.
 use crate::{
     Backend, BackendRef, BlockKey, BlockMetadata, BlockSoundType, BlockState, BlockStateError,
-    BlockStateRange, BlockStateRecord, Host, PushReaction,
+    BlockStateRange, BlockStateRecord, Host, PathType, PushReaction,
 };
+
+/// Static empty-context collision shape of a block state
+/// (`BlockState.getCollisionShape(level, pos, CollisionContext.empty())`), in block-local
+/// coordinates `[min_x, min_y, min_z, max_x, max_y, max_z]`.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum StateCollision {
+    /// The state has the same collision boxes in every position and collision context
+    /// (stone, air, fences, slabs).
+    Fixed(Vec<[f64; 6]>),
+    /// The boxes are the empty-context collision shape, while an entity or placement context
+    /// may see a different shape (scaffolding, powder snow, water, lava, or a block with
+    /// per-entity-kind collision shapes).
+    Contextual(Vec<[f64; 6]>),
+    /// The collision shape depends on the block's position or block entity and cannot be
+    /// answered from the state alone (bamboo, pointed dripstone, shulker boxes, moving pistons).
+    Positional,
+}
+
+/// Static landing properties declared by a block (`BlockBehaviour.Properties`):
+/// `bounceRestitution` and `fallDistanceReduction` only, without block-class `fallOn` overrides
+/// such as hay bales, honey blocks or slime blocks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct BlockLanding {
+    /// `BlockBehaviour.Properties.bounceRestitution`: vertical speed fraction preserved on bounce
+    /// (slime block 1.0, bed and shelf mushroom 0.75, most blocks 0.0).
+    pub bounce_restitution: f32,
+    /// `BlockBehaviour.Properties.fallDistanceReduction`: fraction subtracted from fall distance
+    /// on landing (bed and shelf mushroom 0.5, most blocks 0.0).
+    pub fall_distance_reduction: f32,
+}
+
+impl BlockLanding {
+    /// Construct a static landing-property record.
+    pub const fn new(bounce_restitution: f32, fall_distance_reduction: f32) -> Self {
+        Self {
+            bounce_restitution,
+            fall_distance_reduction,
+        }
+    }
+}
 
 /// One property and its legal values in a state definition.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +98,19 @@ pub enum StateMatchError {
     UnknownProperty(u32),
     /// The property does not admit this value.
     InvalidValue(u32),
+}
+
+/// A vanilla block class or interface a block can belong to (`block instanceof ...`), read
+/// through [`BlockStates::block_class`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum BlockClass {
+    /// `net.minecraft.world.level.block.Fallable`: blocks that can turn into a falling block
+    /// entity — every `FallingBlock` (sand, red sand, gravel, concrete powders, anvils, dragon
+    /// egg), `BrushableBlock` (suspicious sand and gravel), `PointedDripstoneBlock` (pointed
+    /// dripstone, speleothem, sulfur spikes), and mod blocks inheriting from their templates.
+    Fallable,
 }
 
 // no wire: borrowed host or registrar backend; access stays scoped to the owning call.
@@ -149,8 +206,9 @@ impl BlockStates<'_> {
     pub fn has_block_entity(&self, state: BlockState) -> Option<bool> {
         self.backend?.block_state_has_block_entity(state)
     }
-    /// The block entity type id a block of this state carries (`minecraft:chest`). None for an
-    /// unknown state and for a state with no block entity, as for `has_block_entity`.
+    /// The block entity type id a block of this state carries (`minecraft:chest`, or the type a
+    /// mod declared for its block). None for an unknown state and for a state with no block
+    /// entity, as for `has_block_entity`.
     pub fn block_entity_type(&self, state: BlockState) -> Option<String> {
         self.backend?.block_state_block_entity_type(state)
     }
@@ -200,6 +258,25 @@ impl BlockStates<'_> {
     /// None as for `replaceable`.
     pub fn friction(&self, state: BlockState) -> Option<f32> {
         self.backend?.block_state_friction(state)
+    }
+    /// `BlockState.getCollisionShape(level, pos, CollisionContext.empty())` classified by
+    /// whether the state's collision shape is fixed, varies with entity/placement context, or
+    /// depends on position/block entity. None as for `replaceable`.
+    pub fn collision(&self, state: BlockState) -> Option<StateCollision> {
+        self.backend?.block_state_collision(state)
+    }
+    /// Static landing properties from `BlockBehaviour.Properties` (`bounceRestitution` and
+    /// `fallDistanceReduction` only, without block-class `fallOn` overrides). None as for
+    /// `replaceable`.
+    pub fn landing(&self, state: BlockState) -> Option<BlockLanding> {
+        self.backend?.block_state_landing(state)
+    }
+    /// `WalkNodeEvaluator.getPathTypeFromState`: the state's static pathfinding node type
+    /// (after state-only `isPathfindable` parts, without per-position hooks or neighbour rules).
+    /// None until world resources finish loading, for an unknown state, or on a host without a
+    /// game.
+    pub fn path_type(&self, state: BlockState) -> Option<PathType> {
+        self.backend?.block_state_path_type(state)
     }
     /// `Block.getSpeedFactor()`: the horizontal movement multiplier of `state`'s block
     /// (1.0 for most, 0.4 for soul sand and honey). Reads the block's declared movement
@@ -266,6 +343,19 @@ impl BlockStates<'_> {
         self.backend?
             .block_state_correct_tool_for_drops(state, stack)
     }
+    /// Whether `state`'s block belongs to `class` (`block instanceof ...`), read from the game's
+    /// exported block-behaviour tables (including mod blocks inheriting a vanilla template).
+    /// None as for `replaceable`.
+    pub fn block_class(&self, state: BlockState, class: BlockClass) -> Option<bool> {
+        self.backend?.block_state_block_class(state, class)
+    }
+    /// `PoiTypes.forState(state)`: the point-of-interest type identifier `state` belongs to
+    /// (`minecraft:home` for a bed head, `minecraft:meeting` for a bell, `minecraft:librarian`
+    /// for a lectern), including states mods added via `extend_poi_types`. None for a state
+    /// in no POI type, for an unknown state, or on a host without a game.
+    pub fn poi_type(&self, state: BlockState) -> Option<crate::Identifier> {
+        self.backend?.block_state_poi_type(state)
+    }
     /// `BlockState.getPistonPushReaction()`: how a piston treats `state`, read from the
     /// already-resolved per-state reaction cache without loading chunks or running providers
     /// again. None as for `replaceable`, or while a `piston_push_reaction` provider is active.
@@ -302,6 +392,9 @@ mod tests {
         assert_eq!(facts.states_of(crate::BlockKey(0)), None);
         assert_eq!(facts.light_emission(state), None);
         assert_eq!(facts.friction(state), None);
+        assert_eq!(facts.collision(state), None);
+        assert_eq!(facts.landing(state), None);
+        assert_eq!(facts.path_type(state), None);
         assert_eq!(facts.speed_factor(state), None);
         assert_eq!(facts.jump_factor(state), None);
         assert_eq!(facts.is_solid_render(state), None);
@@ -314,6 +407,8 @@ mod tests {
         assert_eq!(facts.requires_correct_tool(state), None);
         let stack = crate::ItemStack::of(crate::ItemKey(0));
         assert_eq!(facts.is_correct_tool_for_drops(state, &stack), None);
+        assert_eq!(facts.block_class(state, BlockClass::Fallable), None);
+        assert_eq!(facts.poi_type(state), None);
         assert_eq!(facts.push_reaction(state), None);
         assert_eq!(facts.enchant_power_bonus(state), None);
     }

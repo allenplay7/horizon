@@ -105,6 +105,7 @@ pub(super) struct Parcel {
     armor_stands: Vec<horizon_client::entities::ArmorStand>,
     cushions: Vec<horizon_client::entities::Cushion>,
     others: Vec<super::commands::OtherEntity>,
+    general: Vec<super::general::GeneralRow>,
     boats: Vec<super::boats::Boat>,
     carts: Vec<super::minecarts::Minecart>,
     crystals: Vec<super::dragon::Crystal>,
@@ -124,11 +125,18 @@ struct Memory {
     uuids: Vec<(u32, [i32; 4])>,
     raw: Vec<(u32, horizon_core::nbt::Tag)>,
     passenger_slots: Vec<(u32, Vec<super::persist::PassengerSlot>)>,
+    unsaved: Vec<u32>,
+    no_physics: Vec<(u32, bool)>,
+    forced_meta: Vec<(u32, [u64; 4])>,
+    restored: Vec<[i32; 4]>,
     died: Vec<u32>,
     love_cause: Vec<(u32, Option<u32>)>,
     last_hurt_by_player: Vec<(u32, super::combat::PlayerCredit)>,
     lead_killers: Vec<(u32, (u128, Dim))>,
     portal: Vec<(u32, horizon_client::nether_portal::PortalState)>,
+    gateway: Vec<(u32, horizon_client::end_gateway::Traveller)>,
+    gateway_arrivals: Vec<super::end::GatewayArrival>,
+    live: Vec<(u32, String)>,
     mob_players: Vec<(u32, u32)>,
     mob_state: Vec<(u32, (i32, bool, Option<i32>))>,
 }
@@ -143,6 +151,48 @@ impl Crossing {
         self.follow.extend(other.follow.drain());
         self.trips.append(&mut other.trips);
         other.arrivals_stuck = 0;
+    }
+
+    /// Whether any crossing parcel is held or waiting in this game.
+    pub(super) fn has_parcels(&self) -> bool {
+        !self.held.is_empty() || !self.waiting.is_empty()
+    }
+
+    /// Drains every held and waiting parcel (for watchdog rescue before forgetting a region game).
+    pub(super) fn drain_parcels(&mut self) -> Vec<Parcel> {
+        let mut out = std::mem::take(&mut self.held);
+        out.append(&mut self.waiting);
+        out
+    }
+
+    /// Entities currently held in `held` parcels for `dim`.
+    pub(super) fn held_entities_in_dim(&self, dim: Dim) -> usize {
+        self.held
+            .iter()
+            .filter(|p| p.dim.is_none_or(|d| d == dim))
+            .map(Parcel::len)
+            .sum()
+    }
+
+    /// Entities currently waiting in `waiting` parcels for `dim`.
+    pub(super) fn waiting_entities_in_dim(&self, dim: Dim) -> usize {
+        self.waiting
+            .iter()
+            .filter(|p| p.dim.is_none_or(|d| d == dim))
+            .map(Parcel::len)
+            .sum()
+    }
+
+    /// Bounded human-readable sample entries for parcels still in `held` / `waiting` for `dim`.
+    pub(super) fn parcel_samples_in_dim(&self, dim: Dim, out: &mut Vec<String>, limit: usize) {
+        for (label, list) in [("held-parcel", &self.held), ("waiting-parcel", &self.waiting)] {
+            for p in list.iter().filter(|p| p.dim.is_none_or(|d| d == dim)) {
+                p.push_samples(label, out, limit);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -165,6 +215,7 @@ impl Parcel {
             + self.armor_stands.len()
             + self.cushions.len()
             + self.others.len()
+            + self.general.len()
             + self.boats.len()
             + self.carts.len()
             + self.crystals.len()
@@ -173,6 +224,12 @@ impl Parcel {
             + self.rockets.len()
             + self.ominous_spawners.len()
             + self.tnts.len()
+            + self
+                .memory
+                .gateway_arrivals
+                .iter()
+                .filter(|a| a.pearl_id().is_some())
+                .count()
     }
 
     /// The ids of every entity it carries.
@@ -185,6 +242,7 @@ impl Parcel {
         ids.extend(self.armor_stands.iter().map(|s| s.id));
         ids.extend(self.cushions.iter().map(|c| c.id));
         ids.extend(self.others.iter().map(|o| o.id));
+        ids.extend(self.general.iter().map(|g| g.id));
         ids.extend(self.boats.iter().map(|b| b.id));
         ids.extend(self.carts.iter().map(|c| c.id));
         ids.extend(self.crystals.iter().map(|c| c.id));
@@ -193,7 +251,207 @@ impl Parcel {
         ids.extend(self.rockets.iter().map(|r| r.id));
         ids.extend(self.ominous_spawners.iter().map(|o| o.id));
         ids.extend(self.tnts.iter().map(|t| t.id));
+        ids.extend(
+            self.memory
+                .gateway_arrivals
+                .iter()
+                .filter_map(|a| a.pearl_id()),
+        );
         ids
+    }
+
+    #[cfg(test)]
+    pub(super) fn memory_has_gateway_arrival_for_test(&self, id: u32) -> bool {
+        self.memory
+            .gateway_arrivals
+            .iter()
+            .any(|a| a.live_id() == Some(id))
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_dropped_for_test(&self, id: u32) -> bool {
+        self.dropped.iter().any(|d| d.id == id)
+    }
+
+    /// The earliest `JoinSeq` among entities in this parcel that are not already live in `live`.
+    /// Used on adoption to rewind `dest.persist.joined_seq` below any unannounced entity whose
+    /// `join_seq` was already overtaken by the process-global `JoinSeq::latest()` in the receiver.
+    fn unannounced_min_join_seq(
+        &self,
+        live: &[(u32, String, bool)],
+    ) -> Option<horizon_client::join_seq::JoinSeq> {
+        let mut min: Option<horizon_client::join_seq::JoinSeq> = None;
+        let mut consider = |id: u32, seq: horizon_client::join_seq::JoinSeq| {
+            if !seq.is_joined() {
+                return;
+            }
+            if id != 0 && live.binary_search_by_key(&id, |e| e.0).is_ok() {
+                return;
+            }
+            min = Some(min.map_or(seq, |prev| prev.min(seq)));
+        };
+        for m in &self.mobs {
+            consider(m.id, m.join_seq());
+        }
+        for d in &self.dropped {
+            consider(d.id, d.join_seq());
+        }
+        for o in &self.orbs {
+            consider(o.id, o.join_seq());
+        }
+        for p in &self.projectiles {
+            consider(p.id, p.join_seq());
+        }
+        for f in &self.falling {
+            consider(f.id, f.join_seq());
+        }
+        for s in &self.armor_stands {
+            consider(s.id, s.join_seq());
+        }
+        for c in &self.cushions {
+            consider(c.id, c.join_seq());
+        }
+        for o in &self.others {
+            consider(o.id, o.join_seq());
+        }
+        for g in &self.general {
+            consider(g.id, g.join_seq());
+        }
+        for b in &self.boats {
+            consider(b.id, b.join_seq());
+        }
+        for c in &self.carts {
+            consider(c.id, c.join_seq());
+        }
+        for c in &self.crystals {
+            consider(c.id, c.join_seq());
+        }
+        for b in &self.breath_clouds {
+            consider(b.id, b.join_seq());
+        }
+        for t in &self.tridents {
+            consider(t.id, t.join_seq());
+        }
+        for r in &self.rockets {
+            consider(r.id, r.join_seq());
+        }
+        for o in &self.ominous_spawners {
+            consider(o.id, o.join_seq());
+        }
+        for t in &self.tnts {
+            consider(t.id, t.join_seq());
+        }
+        min
+    }
+
+    /// Appends up to `limit` total diagnostic strings describing entities inside this parcel.
+    fn push_samples(&self, label: &str, out: &mut Vec<String>, limit: usize) {
+        let mut push = |kind: &str, id: u32, x: f64, y: f64, z: f64| {
+            if out.len() < limit {
+                let cx = (x.floor() as i32) >> 4;
+                let cz = (z.floor() as i32) >> 4;
+                out.push(format!(
+                    "{label}:{kind} #{id} at ({x:.1},{y:.1},{z:.1}) chunk=({cx},{cz}) saved_round={}",
+                    self.saved
+                ));
+            }
+        };
+        for m in &self.mobs {
+            push(&m.kind.id, m.id, m.position.x, m.position.y, m.position.z);
+        }
+        for d in &self.dropped {
+            push("minecraft:item", d.id, d.position.x, d.position.y, d.position.z);
+        }
+        for o in &self.orbs {
+            push(
+                "minecraft:experience_orb",
+                o.id,
+                o.position.x,
+                o.position.y,
+                o.position.z,
+            );
+        }
+        for p in &self.projectiles {
+            push(p.kind.id(), p.id, p.position.x, p.position.y, p.position.z);
+        }
+        for f in &self.falling {
+            push(
+                "minecraft:falling_block",
+                f.id,
+                f.position.x,
+                f.position.y,
+                f.position.z,
+            );
+        }
+        for s in &self.armor_stands {
+            push(
+                "minecraft:armor_stand",
+                s.id,
+                s.position.x,
+                s.position.y,
+                s.position.z,
+            );
+        }
+        for c in &self.cushions {
+            push("cushion", c.id, c.position.x, c.position.y, c.position.z);
+        }
+        for o in &self.others {
+            push(&o.kind, o.id, o.position.x, o.position.y, o.position.z);
+        }
+        for b in &self.boats {
+            push("boat", b.id, b.position.x, b.position.y, b.position.z);
+        }
+        for c in &self.carts {
+            push("minecart", c.id, c.position.x, c.position.y, c.position.z);
+        }
+        for c in &self.crystals {
+            push(
+                "minecraft:end_crystal",
+                c.id,
+                c.position.x,
+                c.position.y,
+                c.position.z,
+            );
+        }
+        for b in &self.breath_clouds {
+            push(
+                "minecraft:area_effect_cloud",
+                b.id,
+                b.at[0],
+                b.at[1],
+                b.at[2],
+            );
+        }
+        for t in &self.tridents {
+            push(
+                "minecraft:trident",
+                t.id,
+                t.position.x,
+                t.position.y,
+                t.position.z,
+            );
+        }
+        for r in &self.rockets {
+            push(
+                "minecraft:firework_rocket",
+                r.id,
+                r.position.x,
+                r.position.y,
+                r.position.z,
+            );
+        }
+        for o in &self.ominous_spawners {
+            push(
+                "minecraft:ominous_item_spawner",
+                o.id,
+                o.position[0],
+                o.position[1],
+                o.position[2],
+            );
+        }
+        for t in &self.tnts {
+            push("minecraft:tnt", t.id, t.position.x, t.position.y, t.position.z);
+        }
     }
 }
 
@@ -250,6 +508,24 @@ fn take_from<T: Joined, const DIRECT: bool>(
     places.into_iter().zip(taken).collect()
 }
 
+fn take_by_id<T: Joined, const DIRECT: bool>(
+    list: &mut JoinList<T, DIRECT>,
+    dest_of: &FxHashMap<u32, usize>,
+    id_of: impl Fn(&T) -> u32,
+) -> Vec<(usize, T)> {
+    let mut places = Vec::new();
+    let taken: Vec<T> = list
+        .extract_if(|item| match dest_of.get(&id_of(item)).copied() {
+            Some(r) => {
+                places.push(r);
+                true
+            }
+            None => false,
+        })
+        .collect();
+    places.into_iter().zip(taken).collect()
+}
+
 fn take_resident<T: Joined>(
     list: &mut ResidentList<T>,
     route: &Strays<'_>,
@@ -283,13 +559,16 @@ impl Game<'_> {
     /// rides, the holder of its lead, the fence knot it is tied to), and nowhere (it stays) when a player is in its
     /// tree. Only mobs that ride, are leashed or follow another entity are in the map; the others go by their own
     /// place.
-    fn mob_anchors(&self) -> FxHashMap<u32, Option<(f64, f64)>> {
+    fn mob_anchors(&self, pinned_gateway: &FxHashSet<u32>) -> FxHashMap<u32, Option<(f64, f64)>> {
         let mut out = FxHashMap::default();
-        let ridden: FxHashSet<u32> = self
+        let mut ridden: FxHashSet<u32> = self
             .lan
             .as_ref()
             .map(|h| h.hub.guests.iter().filter_map(|g| g.vehicle).collect())
             .unwrap_or_default();
+        // Entities waiting on a locally-owned End gateway arrival stay pinned here until their
+        // exit chunk loads and resolves, rather than bouncing back to their source region.
+        ridden.extend(pinned_gateway.iter().copied());
         let index: FxHashMap<u32, usize> = self
             .mobs
             .iter()
@@ -383,7 +662,14 @@ impl Game<'_> {
         &mut self,
         owner: &dyn Fn((i32, i32)) -> Option<RegionId>,
     ) -> Vec<(RegionId, Parcel)> {
-        let anchors = self.mob_anchors();
+        let gateway_waiting: FxHashSet<u32> = self
+            .end
+            .arrivals
+            .iter()
+            .filter(|a| owner(a.target_chunk()).is_none())
+            .filter_map(|a| a.live_id())
+            .collect();
+        let anchors = self.mob_anchors(&gateway_waiting);
         // The UUIDs of the mobs other mobs target, read while they are here: a target that leaves is its UUID.
         let mut targeted: Vec<u32> = self
             .mobs
@@ -419,24 +705,36 @@ impl Game<'_> {
         };
         // Mobs by their root's place; a boat or cart another mob rides goes with that tree's root, which is the
         // vehicle itself (its passengers are routed to it above).
-        let mobs = take_from(&mut self.mobs, &route, |m| match anchors.get(&m.id) {
-            Some(at) => *at,
-            None => v3(&m.position),
+        let mobs = take_from(&mut self.mobs, &route, |m| {
+            if gateway_waiting.contains(&m.id) {
+                return None;
+            }
+            match anchors.get(&m.id) {
+                Some(at) => *at,
+                None => v3(&m.position),
+            }
         });
-        let dropped = take_from(&mut self.dropped, &route, |d| v3(&d.position));
+        let dropped = take_from(&mut self.dropped, &route, |d| {
+            (!gateway_waiting.contains(&d.id))
+                .then_some(())
+                .and_then(|()| v3(&d.position))
+        });
         let orbs = take_from(&mut self.orbs, &route, |o| v3(&o.position));
         let projectiles = take_from(&mut self.creatures.projectiles, &route, |p| v3(&p.position));
         let falling = take_from(&mut self.falling, &route, |f| v3(&f.position));
         let armor_stands = take_from(&mut self.armor_stands, &route, |s| v3(&s.position));
         let cushions = take_from(&mut self.cushions, &route, |c| v3(&c.position));
         let others = take_resident(&mut self.others, &route, |o| v3(&o.position));
+        let general = take_from(&mut self.resident_entities.general.rows, &route, |g| {
+            v3(&g.position)
+        });
         let boats = take_from(&mut self.boats, &route, |b| {
-            (!pinned_vehicles.contains(&b.id))
+            (!pinned_vehicles.contains(&b.id) && !gateway_waiting.contains(&b.id))
                 .then_some(())
                 .and_then(|()| v3(&b.position))
         });
         let carts = take_from(&mut self.carts, &route, |c| {
-            (!pinned_vehicles.contains(&c.id))
+            (!pinned_vehicles.contains(&c.id) && !gateway_waiting.contains(&c.id))
                 .then_some(())
                 .and_then(|()| v3(&c.position))
         });
@@ -474,6 +772,7 @@ impl Game<'_> {
         sort!(armor_stands);
         sort!(cushions);
         sort!(others);
+        sort!(general);
         sort!(boats);
         sort!(carts);
         sort!(crystals);
@@ -574,12 +873,17 @@ impl Game<'_> {
             }
         }
         let m = &mut parcel.memory;
+        m.gateway_arrivals
+            .extend(self.end.take_live_arrivals(&going));
         let dim = self.dim;
         for &id in &ids {
             if let Some(a) = self.entity_attachments.remove(&id) {
                 m.attachments.push((id, a));
             }
             if let Some(u) = self.persist.uuids.remove(&id) {
+                if self.persist.restored.contains(&u) {
+                    m.restored.push(u);
+                }
                 m.uuids.push((id, u));
             }
             if let Some(t) = self.persist.raw.remove(&id) {
@@ -587,6 +891,15 @@ impl Game<'_> {
             }
             if let Some(s) = self.persist.passenger_slots.remove(&id) {
                 m.passenger_slots.push((id, s));
+            }
+            if self.persist.unsaved.remove(&id) {
+                m.unsaved.push(id);
+            }
+            if let Some(v) = self.persist.no_physics.remove(&id) {
+                m.no_physics.push((id, v));
+            }
+            if let Some(v) = self.persist.forced_meta.remove(&id) {
+                m.forced_meta.push((id, v));
             }
             if self.died.remove(&id) {
                 m.died.push(id);
@@ -602,6 +915,13 @@ impl Game<'_> {
             }
             if let Some(s) = self.portals.entities.remove(&id) {
                 m.portal.push((id, s));
+            }
+            if let Some(g) = self.end.gateways.remove(&id) {
+                m.gateway.push((id, g));
+            }
+            if let Ok(i) = self.persist.live.binary_search_by_key(&id, |entry| entry.0) {
+                let (id, kind, _) = self.persist.live.remove(i);
+                m.live.push((id, kind));
             }
             if let Some(host) = self.lan.as_mut() {
                 if let Some(c) = host.mob_players.remove(&id) {
@@ -632,7 +952,23 @@ impl Game<'_> {
         if parcel.saved < written {
             self.regions.saves.resave = true;
         }
+        self.adopt_parcel_now(parcel);
+    }
+
+    /// Unconditionally installs `parcel`'s entities, memory, and far references into this game's
+    /// live lists (bypassing save-round gating). Used by normal adoption after round checks and by
+    /// terminal writes (`stop_region`, landing) so no crossed entity is left stranded outside the
+    /// entity lists when writing to disk.
+    fn adopt_parcel_now(&mut self, mut parcel: Parcel) {
         let n = parcel.len() as u64;
+        for (id, kind) in parcel.memory.live.drain(..) {
+            if let Err(i) = self.persist.live.binary_search_by_key(&id, |entry| entry.0) {
+                self.persist.live.insert(i, (id, kind, true));
+            }
+        }
+        if let Some(min_seq) = parcel.unannounced_min_join_seq(&self.persist.live) {
+            self.persist.joined_seq = self.persist.joined_seq.min(min_seq.saturating_prev());
+        }
         let Parcel {
             mobs,
             dropped,
@@ -642,6 +978,7 @@ impl Game<'_> {
             armor_stands,
             cushions,
             others,
+            general,
             boats,
             carts,
             crystals,
@@ -663,6 +1000,7 @@ impl Game<'_> {
         self.armor_stands.extend(armor_stands);
         self.cushions.extend(cushions);
         self.others.append(&mut others.into_iter().collect());
+        let mut general = general;
         self.boats.extend(boats);
         self.carts.extend(carts);
         self.crystals.extend(crystals);
@@ -678,25 +1016,46 @@ impl Game<'_> {
             uuids,
             raw,
             passenger_slots,
+            unsaved,
+            no_physics,
+            forced_meta,
+            restored,
             died,
             love_cause,
             last_hurt_by_player,
             lead_killers,
             portal,
+            gateway,
+            gateway_arrivals,
+            live: _,
             mob_players,
             mob_state,
         } = memory;
         self.entity_attachments.extend(attachments);
+        if !general.is_empty() {
+            for row in &mut general {
+                self.rebind_transferred_entity(row.id, row);
+            }
+            self.resident_entities.general.rows.extend(general);
+            self.resident_entities.general.mount_writes =
+                self.resident_entities.general.mount_writes.wrapping_add(1);
+        }
         for (id, u) in uuids {
             self.persist.uuids.insert(id, u);
         }
         self.persist.raw.extend(raw);
         self.persist.passenger_slots.extend(passenger_slots);
+        self.persist.unsaved.extend(unsaved);
+        self.persist.no_physics.extend(no_physics);
+        self.persist.forced_meta.extend(forced_meta);
+        self.persist.restored.extend(restored);
         self.died.extend(died);
         self.love_cause.extend(love_cause);
         self.last_hurt_by_player.extend(last_hurt_by_player);
         self.lead_killers.extend(lead_killers);
         self.portals.entities.extend(portal);
+        self.end.gateways.extend(gateway);
+        self.end.arrivals.extend(gateway_arrivals);
         let dim = self.dim;
         if let Some(host) = self.lan.as_mut() {
             host.mob_players.extend(mob_players);
@@ -751,6 +1110,70 @@ impl Game<'_> {
             self.adopt_parcel(p);
         }
         self.write_crossed_entities();
+    }
+
+    /// Force-adopts every queued, held, and waiting parcel for the level in place into this game's
+    /// live entity lists regardless of save round, so terminal shutdown writes (`stop_region`,
+    /// idle/parked level close, server exit) write every crossed entity to disk. Parcels for other
+    /// dimensions remain in `waiting` / `held` until those levels save.
+    pub(super) fn adopt_parcels_for_terminal_write(&mut self) {
+        self.adopt_parcels_unconditionally(false);
+    }
+
+    /// Adopts every queued, held, and waiting parcel for the level in place when a region lands
+    /// back onto the server game (`take_region_back`, `land_resident_set`, `end_spent_region`).
+    /// Preserves crash-safety `resave = true` whenever an adopted parcel carries `parcel.saved <
+    /// written` (matching [`Game::adopt_parcel`]) so entities the sender saved without are written
+    /// promptly on the next tick instead of waiting until the next autosave.
+    pub(super) fn adopt_parcels_for_landing(&mut self) {
+        self.adopt_parcels_unconditionally(true);
+    }
+
+    fn adopt_parcels_unconditionally(&mut self, mark_resave: bool) {
+        let dim = self.dim;
+        let written = self.save_round_written();
+        let id = self
+            .regions
+            .link
+            .as_ref()
+            .map_or(super::region_tasks::SERVER, |l| l.id);
+        let tasks = std::sync::Arc::clone(&self.regions.tasks);
+        for parcel in tasks.take_parcels(id) {
+            if parcel.dim.is_none_or(|d| d == dim) {
+                if mark_resave && parcel.saved < written {
+                    self.regions.saves.resave = true;
+                }
+                self.adopt_parcel_now(parcel);
+            } else {
+                self.regions.crossing.waiting.push(parcel);
+            }
+        }
+        if !self.regions.crossing.held.is_empty() {
+            let (now, later): (Vec<Parcel>, Vec<Parcel>) =
+                std::mem::take(&mut self.regions.crossing.held)
+                    .into_iter()
+                    .partition(|p| p.dim.is_none_or(|d| d == dim));
+            self.regions.crossing.held = later;
+            for parcel in now {
+                if mark_resave && parcel.saved < written {
+                    self.regions.saves.resave = true;
+                }
+                self.adopt_parcel_now(parcel);
+            }
+        }
+        if !self.regions.crossing.waiting.is_empty() {
+            let (now, later): (Vec<Parcel>, Vec<Parcel>) =
+                std::mem::take(&mut self.regions.crossing.waiting)
+                    .into_iter()
+                    .partition(|p| p.dim.is_none_or(|d| d == dim));
+            self.regions.crossing.waiting = later;
+            for parcel in now {
+                if mark_resave && parcel.saved < written {
+                    self.regions.saves.resave = true;
+                }
+                self.adopt_parcel_now(parcel);
+            }
+        }
     }
 
     /// The parcels held for a save round this game has written since, taken in.
@@ -808,9 +1231,7 @@ impl Game<'_> {
                 "regions: {n} entities of {} handed to region {dest}",
                 self.dim.id()
             );
-            self.regions
-                .tasks
-                .region(dest, move |w| w.adopt_parcel(parcel));
+            self.regions.tasks.parcel(dest, parcel);
         }
     }
 
@@ -1100,7 +1521,7 @@ impl Game<'_> {
             else {
                 continue;
             };
-            let Some(kit) = self.lan.as_mut().and_then(|h| h.take_player_kit(conn, dim)) else {
+            let Some(kit) = self.take_player_kit(conn, dim) else {
                 continue;
             };
             self.bind_lan_residents();
@@ -1159,6 +1580,141 @@ impl Game<'_> {
             let waiting = self.arrivals_waiting_here() > 0;
             let c = &mut self.regions.crossing;
             c.arrivals_stuck = if waiting { c.arrivals_stuck + 1 } else { 0 };
+        }
+    }
+
+    /// Pending End gateway arrivals whose destination chunk is outside this game's owned area,
+    /// routed as `Parcel`s to the region that owns the destination chunk (or to `SERVER` when no
+    /// region owns it). Exits owned by this game remain here to load and resolve locally.
+    pub(super) fn route_end_gateway_arrivals(
+        &mut self,
+        shared: Option<&super::regions::SetShared>,
+    ) {
+        if self.end.arrivals.is_empty() {
+            return;
+        }
+        use super::region_tasks::SERVER;
+        let link = self.regions.link.clone();
+        if link.is_none() && shared.is_none() {
+            return;
+        }
+        let dest_for = |chunk: (i32, i32)| -> Option<RegionId> {
+            match (&link, shared) {
+                (Some(link), _) => match link.shared.map.owner_of_chunk(chunk) {
+                    Some(o) if o.id == link.id && !link.shared.server_holds(chunk) => None,
+                    Some(o) if !link.shared.server_owns(chunk) => Some(o.id),
+                    _ => Some(SERVER),
+                },
+                (None, Some(shared)) => {
+                    if shared.server_owns(chunk) {
+                        None
+                    } else {
+                        shared.map.owner_of_chunk(chunk).map(|o| o.id)
+                    }
+                }
+                (None, None) => None,
+            }
+        };
+        let mut kept = Vec::new();
+        let mut dests: Vec<RegionId> = Vec::new();
+        let mut parcels: Vec<Parcel> = Vec::new();
+        let mut live_dest: FxHashMap<u32, usize> = FxHashMap::default();
+        let saved = self.save_round_written();
+        for arrival in std::mem::take(&mut self.end.arrivals) {
+            let Some(dest) = dest_for(arrival.target_chunk()) else {
+                kept.push(arrival);
+                continue;
+            };
+            let idx = if let Some(i) = dests.iter().position(|&d| d == dest) {
+                i
+            } else {
+                dests.push(dest);
+                parcels.push(Parcel {
+                    dim: Some(self.dim),
+                    saved,
+                    ..Parcel::default()
+                });
+                dests.len() - 1
+            };
+            if let Some(id) = arrival.live_id() {
+                live_dest.insert(id, idx);
+            }
+            parcels[idx].memory.gateway_arrivals.push(arrival);
+        }
+        self.end.arrivals = kept;
+        if dests.is_empty() {
+            return;
+        }
+        if !live_dest.is_empty() {
+            // Pull mounted riders along with a travelling vehicle or mount.
+            for _ in 0..8 {
+                let mut added = false;
+                for m in self.mobs.iter() {
+                    if live_dest.contains_key(&m.id) {
+                        continue;
+                    }
+                    if let Some(mount) = m.extra.mount
+                        && let Some(&idx) = live_dest.get(&mount)
+                    {
+                        live_dest.insert(m.id, idx);
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+            let mut targeted: Vec<u32> = self
+                .mobs
+                .iter()
+                .filter_map(|m| match m.ai.target {
+                    Some(Who::Mob(t)) => Some(t),
+                    _ => None,
+                })
+                .collect();
+            targeted.sort_unstable();
+            targeted.dedup();
+            let here: FxHashSet<u32> = if targeted.is_empty() {
+                FxHashSet::default()
+            } else {
+                self.mobs.iter().map(|m| m.id).collect()
+            };
+            let targeted: FxHashMap<u32, [i32; 4]> = targeted
+                .into_iter()
+                .filter(|t| here.contains(t))
+                .map(|t| (t, self.uuid_for(t)))
+                .collect();
+            for (r, m) in take_by_id(&mut self.mobs, &live_dest, |m| m.id) {
+                parcels[r].mobs.push(m);
+            }
+            for (r, d) in take_by_id(&mut self.dropped, &live_dest, |d| d.id) {
+                parcels[r].dropped.push(d);
+            }
+            for (r, b) in take_by_id(&mut self.boats, &live_dest, |b| b.id) {
+                parcels[r].boats.push(b);
+            }
+            for (r, c) in take_by_id(&mut self.carts, &live_dest, |c| c.id) {
+                parcels[r].carts.push(c);
+            }
+            let handed: FxHashSet<u32> = parcels
+                .iter()
+                .flat_map(|p| p.mobs.iter().map(|m| m.id))
+                .collect();
+            self.targets_left_behind(&handed, &targeted);
+            self.bind_lan_residents();
+        }
+        for parcel in &mut parcels {
+            self.pack_memory(parcel);
+        }
+        for (dest, parcel) in dests.into_iter().zip(parcels) {
+            let n = parcel.len() as u64;
+            self.regions.crossing.handed.fetch_add(n, Ordering::Relaxed);
+            log::debug!(
+                "regions: {} End gateway arrivals of {} routed to region {dest}",
+                parcel.memory.gateway_arrivals.len(),
+                self.dim.id()
+            );
+            self.regions.tasks.parcel(dest, parcel);
         }
     }
 }

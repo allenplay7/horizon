@@ -2,6 +2,12 @@
 //! launcher's own updates and the release list.
 use super::*;
 
+/// Whether a launcher download page may be offered: a package-managed copy updates through
+/// its package manager, and a blank website is "hide the link" (see `Links`): no page.
+fn download_page_offered(website: &str, package_managed: bool) -> bool {
+    !package_managed && !website.trim().is_empty()
+}
+
 impl Launcher {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let migration_error = instances::absorb_held_selection().err();
@@ -53,6 +59,7 @@ impl Launcher {
         })
         .detach();
         let mut settings = Settings::load();
+        startup::after_first_frame(window, startup::cleanup_updates);
         if migration_error.is_some() {
             settings.instance_versions_migrated = false;
         }
@@ -73,6 +80,13 @@ impl Launcher {
             });
         }
         let installed = backend::installed();
+        let installed_minecraft = installed
+            .iter()
+            .filter_map(|tag| {
+                horizon_launcher::version_groups::installed_minecraft(&backend::version_dir(tag))
+                    .map(|mc| (tag.clone(), mc))
+            })
+            .collect();
         settings.keep_installed_selection(&installed);
         // The one-time migration from the global native permission: mods turned on now are
         // grandfathered per-mod, so only a new or changed native mod asks again.
@@ -93,19 +107,24 @@ impl Launcher {
             behind: Page::Play,
             switches: 0,
             content_scroll: Scrollbar::default(),
+            sheet_scroll: Scrollbar::default(),
             nav_strip: nav_strip::NavStrip::default(),
             settings_pane: gpui::ScrollHandle::new(),
             settings_query: line_edit::LineEdit::new(String::new(), 80, 40),
             settings_query_focus: cx.focus_handle(),
             settings_query_focused: false,
             whats_new_open: None,
+            versions_open: HashMap::new(),
             settings_marked: 0,
+            blocks_updates_top: std::rc::Rc::new(std::cell::Cell::new(None)),
             version_menu: false,
+            minecraft_menu: false,
             sheet_size: None,
             mods_sticky: sticky::Sticky::default(),
             long_list: cull::Cull::default(),
             updates: Updates::default(),
             checked: None,
+            checking_updates: false,
             update_error: None,
             // The installer the last Update or close started could not put the new launcher in place.
             self_update: horizon_launcher::update_handoff::take_failure()
@@ -122,6 +141,7 @@ impl Launcher {
             releases: Load::Loading,
             stale_list: None,
             installed,
+            installed_minecraft,
             installing: None,
             removing: Vec::new(),
             disk: Vec::new(),
@@ -499,10 +519,67 @@ impl Launcher {
         self.account_menu = false;
     }
 
+    /// Opens Settings straight on the Updates section (in both Glass and Blocky), clearing any
+    /// active Settings search so Updates is always visible and scrolling after layout completes.
+    pub(crate) fn open_settings_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_query.set(String::new());
+        self.go(Page::Settings);
+        if self.theme.glass {
+            self.settings_pane
+                .scroll_to_top_of_item(glass_settings::UPDATES_SECTION);
+            cx.notify();
+            // Next-frame callbacks run before that frame paints: two frames ensures Settings has
+            // laid out its sections before scrolling, then a third refreshes the active nav tab.
+            cx.on_next_frame(window, |_, window, cx| {
+                cx.on_next_frame(window, |this, window, cx| {
+                    if this.theme.glass && this.page == Page::Settings {
+                        this.settings_pane
+                            .scroll_to_top_of_item(glass_settings::UPDATES_SECTION);
+                        cx.notify();
+                        cx.on_next_frame(window, |this, _, cx| {
+                            if this.theme.glass
+                                && this.page == Page::Settings
+                                && this.settings_section(glass_settings::SECTION_COUNT)
+                                    != this.settings_marked
+                            {
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+            });
+        } else {
+            self.blocks_updates_top.set(None);
+            cx.notify();
+            cx.on_next_frame(window, |_, window, cx| {
+                cx.on_next_frame(window, |this, _, cx| {
+                    if !this.theme.glass && this.page == Page::Settings {
+                        if let Some(top) = this.blocks_updates_top.get() {
+                            let pane = this.content_scroll.handle.bounds();
+                            let scrolled = -this.content_scroll.handle.offset().y;
+                            let target = (top - pane.top() + scrolled - px(20.)).max(px(0.));
+                            let clamped = target.min(this.content_scroll.handle.max_offset().y);
+                            this.content_scroll
+                                .handle
+                                .set_offset(gpui::point(px(0.), -clamped));
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        }
+    }
+
     /// The periodic check: as at startup, the release list (which Stable reads) is refreshed with
     /// the updates, but a failed read keeps the list shown.
     pub(crate) fn check_updates(&mut self) {
+        // One check at a time: a second start would let the first answer
+        // clear `checking_updates` while this one is still running.
+        if self.checking_updates {
+            return;
+        }
         self.checked = Some(Instant::now());
+        self.checking_updates = true;
         let tx = self.tx.clone();
         // A failed Stable download is offered again only after a list read from the network.
         let failed = self.stable_failed.is_some();
@@ -552,7 +629,7 @@ impl Launcher {
     }
 
     pub(crate) fn launcher_download_available(&self) -> bool {
-        !backend::package_managed_launcher()
+        download_page_offered(&self.links.website, backend::package_managed_launcher())
     }
 
     pub(crate) fn update_launcher(&mut self, release: Release) {
@@ -662,7 +739,11 @@ impl Launcher {
     }
 
     pub(crate) fn fetch_startup_releases(&mut self) {
+        if self.checking_updates {
+            return;
+        }
         self.checked = Some(Instant::now());
+        self.checking_updates = true;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let updates = backend::releases_and_updates(|releases| {
@@ -757,6 +838,21 @@ mod tests {
         assert!(
             notifications.get() > notifications_after_blur,
             "reactivating the window should notify to repaint"
+        );
+    }
+
+    #[test]
+    fn a_blank_website_offers_no_download_page() {
+        assert!(!download_page_offered("", false), "no website, no page");
+        assert!(
+            !download_page_offered("   ", false),
+            "whitespace hides the link too"
+        );
+        assert!(download_page_offered("https://example.com", false));
+        assert!(download_page_offered("  https://example.com  ", false));
+        assert!(
+            !download_page_offered("https://example.com", true),
+            "package-managed copies update through their package manager"
         );
     }
 }

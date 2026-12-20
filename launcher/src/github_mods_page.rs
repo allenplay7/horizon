@@ -399,15 +399,33 @@ impl Launcher {
     /// The warning, the exact source, and the only way forward: saying they trust it.
     fn github_review(&self, found: &Resolved, only: Option<String>, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        let what = match &found.asset {
-            Some(asset) => trf(
-                "The release file {file} ({source}).",
-                &[("file", &asset.name), ("source", &found.label())],
-            ),
-            None => trf(
+        let what = match found.assets.as_slice() {
+            [] => trf(
                 "The source at commit {commit}.",
                 &[("commit", &found.commit)],
             ),
+            [asset] => trf(
+                "The release file {file} ({source}).",
+                &[("file", &asset.name), ("source", &found.label())],
+            ),
+            assets if assets.len() > 3 => trf(
+                "Check {count} release files from {source} and install the first native mod.",
+                &[
+                    ("source", &found.label()),
+                    ("count", &assets.len().to_string()),
+                ],
+            ),
+            assets => {
+                let files = assets
+                    .iter()
+                    .map(|asset| asset.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                trf(
+                    "Release files to check for a native mod: {files} ({source}).",
+                    &[("source", &found.label()), ("files", &files)],
+                )
+            }
         };
         let (url, open) = (found.source_url(), found.source_url());
         let install = found.clone();

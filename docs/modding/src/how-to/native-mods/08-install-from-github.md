@@ -24,9 +24,12 @@ GitHub installs are not reviewed by the Horizon registry.
 The launcher resolves links through GitHub's public API without sign-in. It reports rate-limit
 errors; set `HORIZON_GITHUB_TOKEN` to use an authenticated rate limit.
 
-A release with a `.hmod` asset installs that package. The launcher compares its SHA-256 with
-GitHub's digest **when GitHub supplies one**. Without a package asset, it downloads the source
-archive at the resolved commit from `codeload.github.com`.
+A release with `.hmod` assets installs the first native package in GitHub's asset order. The
+launcher compares each examined file's SHA-256 with GitHub's digest **when GitHub supplies one**
+and validates the package before deciding its kind. The launcher skips valid content and
+Wasm packages. A download, checksum or validation error stops the install. If none is native, the release is
+refused. Without a package asset, it downloads the source archive at the resolved commit from
+`codeload.github.com`.
 
 Source discovery follows `native-build FOLDER`: each mod is a flat project with
 `horizon-mod.toml`, `[native]`, `Cargo.toml` and `src/`. Each project pins its Horizon commit
@@ -35,7 +38,7 @@ install all with `--all`. Use `--instance NAME` to choose the destination instan
 
 The launcher validates packages and packs source projects into `.hmod` files before installation.
 Validation checks flat source and content layouts and size limits without executing the mod.
-This installer rejects content-only release packages.
+This importer installs only native mods. Install content and Wasm packages separately.
 
 ## Build and update
 

@@ -57,7 +57,7 @@
 //! # Integration sketch
 //!
 //! ```ignore
-//! use horizon_world::level::{self, Behaviours, LevelAccess, LevelEvent, PlaceContext, Ticks, flags};
+//! use horizon_world::level::{self, Behaviours, LevelAccess, LevelEvent, PlaceContext, PlacementSource, Ticks, flags};
 //!
 //! struct GameLevel { chunks: Chunks, random: LegacyRandom, time: i64, events: Vec<LevelEvent> }
 //! impl level::BlockEntityNeighbors for GameLevel {}
@@ -95,7 +95,7 @@
 //!
 //! // Player actions:
 //! behaviours.place_block(&mut level, &mut ticks, &PlaceContext { clicked_pos, face, hit, inside: false,
-//!     yaw, pitch, sneaking, item: "minecraft:oak_stairs".into(), can_use_game_master_blocks: false });
+//!     source: PlacementSource::Player { yaw, pitch, sneaking }, item: "minecraft:oak_stairs".into(), can_use_game_master_blocks: false });
 //! let state = level.block_state(pos);
 //! let block_hit = horizon_core::geometry::BlockHit { block: pos, direction: face, location: hit, inside: false };
 //! behaviours.use_without_item(&mut level, &mut ticks, state, block_hit, player_context);
@@ -233,7 +233,7 @@ pub enum LandingWrite {
 }
 pub use interact::{InteractionResult, PlayerContext, PlayerEffect, UseBranch, hit_slot};
 pub use pistons::{BlockEventData, MovingPiston};
-pub use place::{PlaceContext, PlaceOutcome, PlacementContext, PlacementPreview};
+pub use place::{PlaceContext, PlaceOutcome, PlacementContext, PlacementPreview, PlacementSource};
 pub use portal::PortalShape;
 pub use states::{BlockId, PropKey, StateTable};
 pub use tick::{Precipitation, PrecipitationKind, RandomTickMask, RandomTickMaskUpdate};
@@ -435,7 +435,9 @@ pub enum LevelEvent {
     /// (a nether portal won its zombified piglin roll; the caller checks
     /// `anyPlayerCloseEnoughForSpawning` and spawns below the portal),
     /// `"golem"` (a carved pumpkin or `#horizon:golem_heads` block was placed;
-    /// the caller builds the golem its blocks complete).
+    /// the caller builds the golem its blocks complete), `"wither"` (a wither
+    /// skeleton skull was placed by a placement; the caller checks the
+    /// wither pattern).
     BlockEvent {
         pos: BlockPos,
         state: BlockStateId,
@@ -694,6 +696,11 @@ pub trait LevelAccess: BlockEntityNeighbors {
     fn disable_carpet_duplication(&self) -> bool {
         false
     }
+    /// Whether piston moves disable vanilla TNT entity duplication (`server.toml` `[exploits]
+    /// disable_tnt_duplication`). Defaults to `false` for 1:1 vanilla 26.3 parity.
+    fn disable_tnt_duplication(&self) -> bool {
+        false
+    }
     /// Observe the piston at `piston` having pushed the blocks `push` one step
     /// `direction` and destroyed `destroy`, at the end of
     /// `PistonBaseBlock.moveBlocks`, after the neighbour updates. The default
@@ -744,17 +751,22 @@ pub trait LevelAccess: BlockEntityNeighbors {
         false
     }
     /// Observe `BlockState.handleNeighborChanged` before the block handles it,
-    /// with the level's `ticks`, as vanilla's `neighborChanged` gets the level
-    /// itself (a diode schedules its tick there). The default does nothing;
-    /// implementations must not alter the update queue.
+    /// with the level's `ticks`, as vanilla's `neighborChanged` gets the mutable
+    /// level itself (a part may read signals, schedule ticks, or write blocks
+    /// immediately). Any follow-up neighbour updates from `Behaviours::set_block`
+    /// queue onto the active `NeighborUpdater` and stay bounded by `updater.max`.
+    /// Returns `true` when a listener ran so the caller can re-check whether the
+    /// block at `pos` changed before running vanilla handling on `state`. The
+    /// default does nothing and returns `false`.
     fn observe_neighbor_changed(
-        &self,
+        &mut self,
         _ticks: &mut Ticks,
         _pos: BlockPos,
         _state: BlockStateId,
         _changed: BlockId,
         _moved: bool,
-    ) {
+    ) -> bool {
+        false
     }
     /// Whether the block `state` must not run its template's own behaviour now: a mod block
     /// whose mod is installed and switched off. Its hooks are off, and the template's ticks,
@@ -863,6 +875,11 @@ pub trait LevelAccess: BlockEntityNeighbors {
         _new: &mut Option<BlockStateId>,
     ) {
     }
+    /// An item's placement source override, before `BlockPlaceContext` resolves
+    /// the target. `None` retains the source of the original click.
+    fn placement_source(&self, _context: &PlacementContext) -> Option<PlacementSource> {
+        None
+    }
     /// `Block.getStateForPlacement(BlockPlaceContext)` for the block whose
     /// default state is `state`, before the block computes the state it is
     /// placed in: a native mod chooses it for its own blocks (a block that
@@ -876,6 +893,7 @@ pub trait LevelAccess: BlockEntityNeighbors {
     #[allow(clippy::option_option)]
     fn before_state_for_placement(
         &self,
+        _ticks: &Ticks,
         _state: BlockStateId,
         _context: &PlacementContext,
         _fluid: FluidState,
@@ -890,6 +908,7 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// default does nothing.
     fn before_can_survive(
         &self,
+        _ticks: &Ticks,
         _pos: BlockPos,
         _state: BlockStateId,
         _survives: &mut Option<bool>,
@@ -1135,6 +1154,12 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// the container at `pos`: someone has it open (a double chest's menu
     /// counts for both halves; a copper golem's open chest too).
     fn container_open(&self, _pos: BlockPos) -> bool {
+        false
+    }
+    /// `Level.getBlockEntity(pos) instanceof Container`
+    /// (`JukeboxBlockEntity.isInPlaylistMode`): whether a container block
+    /// entity lives at `pos`. The default has none.
+    fn block_entity_is_container(&self, _pos: BlockPos) -> bool {
         false
     }
     /// `ContainerOpenersCounter.recheckOpenCount` for the chest or ender chest
@@ -1389,13 +1414,17 @@ pub trait LevelAccess: BlockEntityNeighbors {
     /// Whether a block entity a mod made lives at `pos` (`native_block_entity`),
     /// whatever its block's template: it is removed with its block, as for a
     /// template that has one, and a piston moves it only when the block's
-    /// part answers `Some(true)` ([`Self::adjust_piston_carries_block_entity`]).
+    /// part answers `Some(true)` ([`Self::adjust_piston_carries_block_entity`]),
+    /// except a push-only block pushed in line, which moves with it unasked
+    /// when it can be carried ([`Self::piston_block_entity_carriable`]).
     fn has_mod_block_entity(&self, _pos: BlockPos) -> bool {
         false
     }
     /// The `piston_carries_block_entity` hook (Horizon's own) for the block
-    /// `state` at `pos`, asked at the last step of `PistonBaseBlock.isPushable`, for a block that got
-    /// past its push reaction: `Some(false)` keeps it in place, `Some(true)`
+    /// `state` at `pos`, asked at the last step of `PistonBaseBlock.isPushable`, only on the
+    /// tableswitch's default branch (IMMOVEABLE, POPPED and PUSH return before it; PUSH
+    /// in line still meets [`Self::piston_block_entity_carriable`]): `Some(false)`
+    /// keeps it in place, `Some(true)`
     /// lets a piston move it with its block entity, and `None` keeps
     /// vanilla's rule (a block with a block entity does not move). The default
     /// answers `None`.
@@ -1405,6 +1434,16 @@ pub trait LevelAccess: BlockEntityNeighbors {
         _state: BlockStateId,
     ) -> Option<bool> {
         None
+    }
+    /// Whether the block entity at `pos` can be taken out and carried by a
+    /// moving piston without losing position-owned data: a live owned
+    /// payload that is not out for its own tick. This is the guard behind a
+    /// `Some(true)` answer above, and it is also applied to a push-only
+    /// block pushed in line, which moves without the carries hook being
+    /// asked. The default is `true`: levels that hold no block entities, or
+    /// hold them live, have nothing the carry would lose.
+    fn piston_block_entity_carriable(&self, _pos: BlockPos, _state: BlockStateId) -> bool {
+        true
     }
     /// Take the block entity at `from` out of the level with its
     /// attachments, running none of its removal side effects, for the moving
@@ -1567,6 +1606,25 @@ impl Behaviours {
         gameplay: &[G],
     ) -> io::Result<Self> {
         data::load_with_gameplay(registry, resources_dir, behaviour, gameplay)
+    }
+    /// [`Self::load`] with the collision shapes the game's collision registry
+    /// already resolved from `cached-collision.nbt`.
+    pub fn load_with_shapes(
+        registry: &BlockRegistry,
+        resources_dir: &Path,
+        shapes: &crate::collision::CachedCollisionRegistry<'_>,
+    ) -> io::Result<Self> {
+        data::load_with_shapes(registry, resources_dir, shapes)
+    }
+    /// [`Self::load_with_gameplay`] with the collision shapes already resolved.
+    pub fn load_with_gameplay_and_shapes<G: GameplayStateSource>(
+        registry: &BlockRegistry,
+        resources_dir: &Path,
+        behaviour: &serde_json::Value,
+        gameplay: &[G],
+        shapes: &crate::collision::CachedCollisionRegistry<'_>,
+    ) -> io::Result<Self> {
+        data::load_with_gameplay_and_shapes(registry, resources_dir, behaviour, gameplay, shapes)
     }
 
     pub fn load_with_behaviour_json(
@@ -1769,7 +1827,30 @@ impl Behaviours {
         source: Option<LevelEventPlayer>,
     ) -> bool {
         self.sim(level, ticks)
-            .player_destroy(pos, creative, correct_tool, source)
+            .player_destroy(pos, None, creative, correct_tool, source)
+    }
+    /// [`Self::player_destroy_block`] after the caller ran a block's own `playerWillDestroy`
+    /// steps: `will_destroy` is the state they hand on to `Block.playerWillDestroy` (the original
+    /// tripwire that shears disarmed in the world, a decorated pot cracked), which its particles
+    /// and `block_destroy` game event carry instead of the block now in the world.
+    #[allow(clippy::too_many_arguments)]
+    pub fn player_destroy_block_as<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+        will_destroy: BlockStateId,
+        creative: bool,
+        correct_tool: bool,
+        source: Option<LevelEventPlayer>,
+    ) -> bool {
+        self.sim(level, ticks).player_destroy(
+            pos,
+            Some(will_destroy),
+            creative,
+            correct_tool,
+            source,
+        )
     }
     /// `IceBlock.playerDestroy` after the drops: mined ice melts into water
     /// unless the tool prevents ice melting (silk touch). `destroyed` is the
@@ -2176,9 +2257,17 @@ pub(crate) struct Sim<'a, L: LevelAccess + ?Sized> {
     pub b: &'a Behaviours,
     pub level: &'a mut L,
     pub ticks: &'a mut Ticks,
+    /// Optional read-only ticks used for signal inputs (`comparator_outputs`,
+    /// `moving_pistons`) when a dry-run query borrows live signal state while
+    /// writing any scheduled ticks into a separate scratch `Ticks`.
+    pub(crate) signal_ticks: Option<&'a Ticks>,
     /// `RedstoneWireBlock.shouldSignal` is false while a wire samples its
     /// neighbours (`getBlockSignal`).
     pub wire_signal_off: std::cell::Cell<bool>,
+    /// `ScaffoldingBlockItem.updatePlacementContext` stepped out of bounds
+    /// above the build limit during this placement, so vanilla would have
+    /// told the placing server player (`sendBuildLimitMessage`).
+    pub scaffolding_too_high: bool,
 }
 /// A read-only view of a level for the queries that change nothing: `SignalGetter`,
 /// and the block, shape and moving-piston reads its wire connections ask. `Sim`
@@ -2198,7 +2287,7 @@ impl<'a, L: LevelAccess + ?Sized> Sim<'a, L> {
         Signals {
             b: self.b,
             level: &*self.level,
-            ticks: &*self.ticks,
+            ticks: self.signal_ticks.unwrap_or(&*self.ticks),
             wire_signal_off: self.wire_signal_off.get(),
         }
     }
@@ -2226,7 +2315,9 @@ impl Behaviours {
             b: self,
             level,
             ticks,
+            signal_ticks: None,
             wire_signal_off: std::cell::Cell::new(false),
+            scaffolding_too_high: false,
         }
     }
 }

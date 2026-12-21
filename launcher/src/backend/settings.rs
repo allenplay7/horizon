@@ -97,6 +97,10 @@ pub struct Settings {
     /// means yes; removing the entry stores `false`, so it doesn't come back on the next start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop_entry: Option<bool>,
+    /// macOS: whether the launcher keeps its command line tool on the PATH (`cli_path`). Unset
+    /// means yes; taking it away stores `false`, so it isn't linked again on the next start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_path: Option<bool>,
     /// Extra arguments for the game's command line, as one line (see [`split_args`]). Empty by
     /// default. Appended after the launcher's own arguments, so they can add to or override them.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -128,11 +132,11 @@ pub struct Settings {
     /// one now (the owner gate's screen).
     #[serde(default)]
     pub owner_notice_seen: bool,
-    /// Seconds a partner banner (the sidebar's card or the Servers page's banner) has been on
-    /// screen, over every start, up to `partner::SEEN_BEFORE_HIDE`: only then can the player hide it.
+    /// Seconds elapsed over every start, up to `partner::SEEN_BEFORE_HIDE`: only then can the
+    /// player hide the Servers page's partner banner.
     #[serde(default)]
     pub partner_seen_secs: u64,
-    /// The player hid a partner banner: the sidebar's card and the Servers page's banner are both gone for good.
+    /// The player hid the Servers page's partner banner for good.
     #[serde(default)]
     pub partner_hidden: bool,
     /// What the window does while the game runs. Stays by default.
@@ -568,6 +572,7 @@ impl Settings {
             drop_bad::<bool>(fields, "show_outdated_versions");
             drop_bad::<Option<usize>>(fields, "keep_versions");
             drop_bad::<Option<bool>>(fields, "desktop_entry");
+            drop_bad::<Option<bool>>(fields, "cli_path");
             drop_bad::<String>(fields, "game_args");
             drop_bad::<Option<String>>(fields, "proxy");
             drop_bad::<bool>(fields, "ping_notice_seen");
@@ -619,6 +624,10 @@ impl Settings {
     /// Whether the launcher keeps its entry in the applications menu (Linux).
     pub fn desktop_entry(&self) -> bool {
         self.desktop_entry.unwrap_or(true)
+    }
+    /// Whether the launcher keeps its command line tool on the PATH (macOS).
+    pub fn cli_path(&self) -> bool {
+        self.cli_path.unwrap_or(true)
     }
     /// The window's language: the one picked, else the system's.
     pub fn language(&self) -> crate::i18n::Language {

@@ -69,12 +69,19 @@ pub(super) struct NativeLifecycle {
     pub(super) tasks: SharedTasks,
     /// The mods' HTTP requests (`http_get`): dropped whenever a world opens or closes.
     pub(super) http: super::native_http::SharedHttpQueue,
+    /// The mods' client HTTP requests (`client_http_get`): dropped whenever a world opens or closes.
+    pub(super) client_http: super::native_http::SharedHttpQueue,
+    /// The mods' client WebSockets (`websocket_open`): dropped whenever a world opens or closes.
+    pub(super) websocket: super::native_websocket::SharedWebSocketQueue,
     /// The section `entity_entering_section` files each entity under, for this epoch's world.
     pub(super) entity_sections: super::entity_sections::EntitySections,
     pub(super) section_observer: super::entity_sections::observer_cache::ObserverCache,
     /// Tossed item entities `item_toss` is still asking about, innermost last: a join flush
     /// stops before them, so a cancel never takes back an entity already announced.
     pub(super) held_joins: Vec<u32>,
+    /// Tossed item entities a listener asked to hand back to the thrower if it cancels
+    /// (`item_entity_return_on_cancel`); each toss clears its own id once it is decided.
+    pub(super) return_on_cancel: Vec<u32>,
     /// The stamp each id-assigning list had when a pass over it last left no entity without an id
     /// (`Game::assign_pending_join_ids`): an unwritten list is not walked again.
     pub(super) ids_assigned: [Option<horizon_client::join_seq::ListStamp>; 5],
@@ -114,6 +121,8 @@ impl NativeLifecycle {
         });
         self.tasks = from.tasks.clone();
         self.http = from.http.clone();
+        self.client_http = from.client_http.clone();
+        self.websocket = from.websocket.clone();
     }
 
     /// The open starts: a fresh process-wide epoch, never reused.
@@ -121,6 +130,8 @@ impl NativeLifecycle {
         let epoch = fresh_epoch().get();
         self.tasks.clear();
         self.http.clear();
+        self.client_http.clear();
+        self.websocket.clear();
         self.attempt = Some(OpenAttempt {
             authority,
             epoch,
@@ -150,6 +161,8 @@ impl NativeLifecycle {
         self.attempt = None;
         self.tasks.clear();
         self.http.clear();
+        self.client_http.clear();
+        self.websocket.clear();
         context
     }
 
@@ -169,6 +182,8 @@ impl NativeLifecycle {
         self.attempt = None;
         self.tasks.clear();
         self.http.clear();
+        self.client_http.clear();
+        self.websocket.clear();
         context
     }
 
@@ -182,6 +197,8 @@ impl NativeLifecycle {
         self.attempt = None;
         self.tasks.clear();
         self.http.clear();
+        self.client_http.clear();
+        self.websocket.clear();
         context
     }
 
@@ -254,11 +271,13 @@ impl Game<'_> {
         }
         self.attachment_indexes.clear();
         self.passages.retire_world();
+        self.creative_screen.invalidate_catalog();
         self.native_lifecycle
             .begin_open(self.native_lifecycle_authority());
     }
 
     pub(super) fn native_lifecycle_world_ready(&mut self) {
+        self.refresh_creative_catalog();
         if let Some(context) = self.native_lifecycle.world_open_ready() {
             self.native_server_started(context.authority == Authority::DedicatedServer);
         }
@@ -341,6 +360,30 @@ impl Game<'_> {
             if let Some(payload) = panic {
                 std::panic::resume_unwind(payload);
             }
+        }
+    }
+
+    /// Client HTTP answers and WebSocket events that arrived since the last tick: a bounded batch each, in the
+    /// order they arrived, each to the mod that asked; one hook panicking does not drop the others.
+    pub(super) fn native_client_tick_network(&mut self) {
+        let panic = run_all(
+            self,
+            |game| game.native_lifecycle.client_http.pop_ready(),
+            |game, done| {
+                game.native_client_http_response(done.owner, done.ticket, done.token, &done.outcome)
+            },
+        );
+        let panic = panic.or(run_all(
+            self,
+            |game| game.native_lifecycle.websocket.pop_ready(),
+            |game, event| {
+                game.native_websocket_event(event.owner, event.ticket, event.token, &event.event)
+            },
+        ));
+        self.native_lifecycle.client_http.take_arrived();
+        self.native_lifecycle.websocket.take_arrived();
+        if let Some(payload) = panic {
+            std::panic::resume_unwind(payload);
         }
     }
 

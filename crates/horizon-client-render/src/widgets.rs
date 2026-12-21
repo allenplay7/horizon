@@ -6,8 +6,7 @@
 use crate::gamepad::ScrollArea;
 use std::cell::{Cell, RefCell};
 
-/// The mouse cursor a frame's widgets asked for (`CursorTypes`; the others
-/// aren't asked for yet).
+/// The mouse cursor a frame's widgets asked for (`CursorTypes`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Cursor {
     #[default]
@@ -20,6 +19,10 @@ pub enum Cursor {
     ResizeNs,
     /// `CursorTypes.RESIZE_EW`: a slider held horizontally.
     ResizeEw,
+    /// `CursorTypes.RESIZE_ALL`: only mods ask for it.
+    ResizeAll,
+    /// `CursorTypes.CROSSHAIR`: only mods ask for it.
+    Crosshair,
 }
 
 thread_local! {
@@ -733,7 +736,12 @@ pub enum What {
         hovered_row: Option<usize>,
     },
     /// `RecipeButton`: "Recipe for <item>".
-    Recipe { item: String, more: bool },
+    Recipe {
+        item: String,
+        more: bool,
+        /// Its column and row (1-based) in the grid, when narrated.
+        grid: Option<(usize, usize)>,
+    },
     /// `RecipeBookComponent`: one narratable, HOVERED whenever `visible`
     /// (whatever the mouse and the focus), that narrates the widget
     /// `findNarratableWidget` picks among its own one level in, with no
@@ -890,9 +898,17 @@ impl Narratable {
             What::Recipe {
                 item: item.into(),
                 more,
+                grid: None,
             },
             rect,
         )
+    }
+    /// The recipe's column and row (1-based) in its grid, for its narration.
+    pub fn recipe_grid(mut self, column: usize, row: usize) -> Self {
+        if let What::Recipe { grid, .. } = &mut self.what {
+            *grid = Some((column, row));
+        }
+        self
     }
     pub fn key(mut self, key: u64) -> Self {
         self.key = key;

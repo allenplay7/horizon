@@ -489,7 +489,6 @@ fn missing_slices_for_unpublished_hosts_and_sides_report_an_unsupported_host() {
     let fixture = Fixture::new();
     let sdk = fixture.sdk(&[]).unwrap();
     for (triple, side) in [
-        ("x86_64-apple-darwin", Side::Client),
         ("x86_64-apple-darwin", Side::Server),
         ("aarch64-pc-windows-gnullvm", Side::Client),
         ("aarch64-pc-windows-gnullvm", Side::Server),
@@ -507,6 +506,32 @@ fn missing_slices_for_unpublished_hosts_and_sides_report_an_unsupported_host() {
         )
         .unwrap_err();
         assert_eq!(refusal, Refusal::Host, "{triple} {side:?}");
+    }
+}
+
+#[test]
+fn missing_intel_mac_client_slices_report_an_incomplete_sdk() {
+    let fixture = Fixture::new();
+    let sdk = fixture.sdk(&[]).unwrap();
+    let refusal = slices_in(
+        &fixture.scratch.path().join("prebuilt"),
+        &sdk,
+        &fixture.base(),
+        Route::Engine,
+        "x86_64-apple-darwin",
+        Side::Client,
+        &|_| {},
+        &|| Ok(()),
+    )
+    .unwrap_err();
+    let Refusal::Refused { why, .. } = refusal else {
+        panic!("expected a refusal naming the missing slices, got {refusal:?}");
+    };
+    for kind in ["runtime", "api", "engine"] {
+        assert!(
+            why.contains(&format!("{kind}-x86_64-apple-darwin.tar.xz")),
+            "{why}"
+        );
     }
 }
 
@@ -542,6 +567,40 @@ fn missing_windows_server_slices_name_the_build_and_archives() {
                 "{why}"
             );
         }
+    }
+}
+
+#[test]
+fn a_complete_windows_server_sdk_supplies_all_engine_route_slices() {
+    let fixture = Fixture::new();
+    let names = [Kind::Runtime, Kind::Api, Kind::Engine]
+        .map(|kind| Asset::name(kind, "x86_64-pc-windows-gnu", Side::Server));
+    let files = names.each_ref().map(|name| (name.as_str(), SLICE));
+    let index = index_of(&files, rust_toolchain::VERSION).to_json();
+    let tag = tag(COMMIT);
+    publish(
+        &fixture.scratch.path().join("base"),
+        &tag,
+        &tag,
+        &fixture.key,
+        index.as_bytes(),
+        &files,
+    );
+    let sdk = index_in(&fixture.kept(), &fixture.base(), COMMIT).unwrap();
+    let package = slices_in(
+        &fixture.scratch.path().join("prebuilt"),
+        &sdk,
+        &fixture.base(),
+        Route::Engine,
+        "x86_64-pc-windows-gnu",
+        Side::Server,
+        &|_| {},
+        &|| Ok(()),
+    )
+    .unwrap();
+    for slice in [&package.runtime, &package.api, &package.engine] {
+        assert_eq!(fs::read(slice.join("deps/a.rmeta")).unwrap().len(), 8);
+        assert!(stamp_path(slice).is_file());
     }
 }
 
@@ -1178,6 +1237,51 @@ fn a_listed_sdk_is_read_at_the_lists_pin() {
         index_in(&kept, &base(&bytes), COMMIT).unwrap().commit(),
         COMMIT
     );
+}
+
+/// A kept index the current list no longer pins (a republished SDK for the
+/// same commit) is refreshed at the pin before anything builds on it; with
+/// the pin unreachable, the kept index stands.
+#[test]
+fn a_kept_index_superseded_by_the_lists_pin_is_refreshed() {
+    let fixture = Fixture::new();
+    fixture.sdk(&[]).unwrap();
+    let (runtime, api) = (runtime(), api());
+    let index_b = index_of(
+        &[(runtime.as_str(), SLICE), (api.as_str(), b"other slice")],
+        rust_toolchain::VERSION,
+    )
+    .to_json();
+    let tag = tag(COMMIT);
+    publish(
+        &fixture.scratch.path().join("base"),
+        &tag,
+        &tag,
+        &fixture.key,
+        index_b.as_bytes(),
+        &[(runtime.as_str(), SLICE), (api.as_str(), b"other slice")],
+    );
+    let pinned_b = Base {
+        keys: Vec::new(),
+        listed: vec![listed_tag(&tag, index_b.as_bytes())],
+        ..fixture.base()
+    };
+    let fresh = index_in(&fixture.kept(), &pinned_b, COMMIT).unwrap();
+    assert_eq!(
+        fresh.sha256(),
+        sha256(index_b.as_bytes()),
+        "the pinned index, not the kept one"
+    );
+
+    // The pin names bytes nobody serves: the kept (just refreshed) index stands.
+    let unreachable = Base {
+        from: Source::Folder(fixture.scratch.path().join("nowhere")),
+        keys: Vec::new(),
+        listed: vec![listed_tag(&tag, b"another index")],
+        ..fixture.base()
+    };
+    let kept = index_in(&fixture.kept(), &unreachable, COMMIT).unwrap();
+    assert_eq!(kept.sha256(), sha256(index_b.as_bytes()));
 }
 
 /// A game version the list names takes its index at the list's pin, with no signature beside it.

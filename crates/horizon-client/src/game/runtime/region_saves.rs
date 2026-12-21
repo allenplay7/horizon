@@ -402,7 +402,11 @@ impl Game<'_> {
             if !self.region_write_allowed() {
                 return Err(RegionAbandoned.into());
             }
-            if flush { self.save.flush() } else { Ok(()) }
+            if flush {
+                self.save.flush_durable()
+            } else {
+                Ok(())
+            }
         });
         if let Err(e) = written {
             if is_region_abandoned_err(&*e) || !self.region_write_allowed() {
@@ -516,7 +520,7 @@ impl Game<'_> {
             return Ok(());
         };
         host.hub.guests.update_all(|g| {
-            if g.placed && !is_abandoned() {
+            if g.placed && g.participates_in_player_simulation() && !is_abandoned() {
                 self.player_autosaves.enqueue(g, &self.world_root);
             }
         });

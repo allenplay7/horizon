@@ -149,18 +149,22 @@ fn frame(surface: &mut super::Surface<'_>) -> Result<String, String> {
                     choices.push(format!("self.{source}{filter}.map(|(p,_)| unsafe {{ (&{s}*p).{}() as &{m}dyn {path} }})", method.name));
                 }
             }
-            // Lent by some calls only: any other call reaches it through its host.
-            if !mutable
-                && let Some((_, from, expr)) =
-                    super::LENT_OR_REACHED.iter().find(|(o, ..)| o == owner)
-            {
-                choices.push(format!("unsafe {{ self.{from}() }}.ok().map(|h| {expr})"));
+            // Prefer a directly lent service, then the level view, then the full host.
+            if !mutable {
+                for (_, from, expr) in super::LENT_OR_REACHED.iter().filter(|(o, ..)| o == owner) {
+                    choices.push(format!("unsafe {{ self.{from}() }}.ok().map(|h| {expr})"));
+                }
             }
             let expr = choices.join(".or_else(|| ");
             let expr = format!("{expr}{}", ")".repeat(choices.len().saturating_sub(1)));
             writeln!(methods, "pub unsafe fn {name}{suffix}(&self) -> Result<&'static {m}dyn {path}, ServeError> {{ {expr}.ok_or(ServeError::Missing(\"{name}\")) }}", suffix=if mutable {"_mut"} else {""}, m=if mutable {"mut "} else {""}).unwrap();
         }
     }
+    writeln!(
+        methods,
+        "pub unsafe fn block_states_backend(&self) -> Result<&'static dyn mod_api::prelude::BlockStatesBackend, ServeError> {{ unsafe {{ self.backend() }}.map(|b| b as &'static dyn mod_api::prelude::BlockStatesBackend).or_else(|_| unsafe {{ self.level_host() }}.map(|l| l.block_states().backend())) }}"
+    )
+    .unwrap();
     Ok(format!(
         "#[derive(Default)] pub struct Frame {{ {fields} }}\n// SAFETY: pointers are used only by unsafe serve during the synchronous call that lent them.\nunsafe impl Send for Frame {{}}\nimpl Frame {{ {methods} }}"
     ))
@@ -277,6 +281,10 @@ fn event_input(
                     && types.defs[*d].view.is_none()
                 {
                     event_input(types, *d, &path, setup, put, None);
+                } else if let Ty::Option(opt_inner) = ty
+                    && matches!(&**opt_inner, Ty::Named(d) if types.defs[*d].view.is_some())
+                {
+                    write!(put, "w.put_opt({path}.as_ref());").unwrap();
                 } else if lifetime_def(types, ty)
                     && !matches!(inner, Ty::Named(d) if types.defs[*d].view.is_some())
                 {
@@ -558,6 +566,26 @@ impl Cx {
     );
     code.push_str("pub unsafe fn serve(id: u32, cx: *mut Cx, bytes: &[u8], out: &mut Writer) -> Result<(), ServeError> { let mut input = Reader::new(bytes); match id {\n");
     let imports = imports(&surface.methods);
+    // A name declared on both a host and its wider side host (as `data_fix` is on `Host` and
+    // kept on `ServerHost`) is ambiguous on the wider `dyn` receiver: qualify those serve calls
+    // with their declaring area trait.
+    let mut owners_by_name: std::collections::HashMap<&str, std::collections::HashSet<&str>> =
+        std::collections::HashMap::new();
+    for m in imports
+        .iter()
+        .copied()
+        .chain(held_methods(&surface.methods))
+    {
+        owners_by_name
+            .entry(m.name.as_str())
+            .or_default()
+            .insert(m.owner);
+    }
+    let duplicated_names: std::collections::HashSet<&str> = owners_by_name
+        .iter()
+        .filter(|(_, owners)| owners.len() > 1)
+        .map(|(name, _)| *name)
+        .collect();
     let mut import_gaps = Vec::new();
     for (id, m) in imports
         .iter()
@@ -681,6 +709,8 @@ impl Cx {
             )
         } else if m.owner == "ConfigFiles" {
             "unsafe { (&*cx).frame()?.config_files(file_root)? }".to_string()
+        } else if m.via.as_deref() == Some("host::block_states::BlockStatesBackend") {
+            "unsafe { (&*cx).frame()?.block_states_backend()? }".to_string()
         } else {
             format!(
                 "unsafe {{ (&*cx).frame()?.{}{}()? }}",
@@ -718,7 +748,15 @@ impl Cx {
         } else {
             ""
         };
-        writeln!(code, "{id} => {{ #[inline(never)] unsafe fn invoke(cx: *mut Cx, input: &mut Reader<'_>, out: &mut Writer) -> Result<(), ServeError> {{ {body} if !input.rest().is_empty() {{ return Err(ServeError::Decode(WireError::Tag(u32::MAX))); }} {access} {prepared_check} let receiver = {receiver}; let answer = receiver.{}({}); {answer} Ok(()) }} unsafe {{ invoke(cx, &mut input, out)?; }} }},",m.name,args.join(",")).unwrap();
+        let call = match (&m.via, is_held) {
+            (Some(via), false) if duplicated_names.contains(m.name.as_str()) => {
+                let args = args.join(", ");
+                let sep = if args.is_empty() { "" } else { ", " };
+                format!("{}::{}({receiver}{sep}{args})", trait_path(via), m.name)
+            }
+            _ => format!("receiver.{}({})", m.name, args.join(", ")),
+        };
+        writeln!(code, "{id} => {{ #[inline(never)] unsafe fn invoke(cx: *mut Cx, input: &mut Reader<'_>, out: &mut Writer) -> Result<(), ServeError> {{ {body} if !input.rest().is_empty() {{ return Err(ServeError::Decode(WireError::Tag(u32::MAX))); }} {access} {prepared_check} let receiver = {receiver}; let answer = {call}; {answer} Ok(()) }} unsafe {{ invoke(cx, &mut input, out)?; }} }},",).unwrap();
     }
     code.push_str("_ => return Err(ServeError::Unsupported(id)) } Ok(()) }\n");
     writeln!(
@@ -901,7 +939,10 @@ impl Cx {
                                         .unwrap();
                                     write!(apply, "{owner}.__wire_apply({local});").unwrap();
                                 } else if leaf.view {
-                                    if tick_reply.is_some() {
+                                    if leaf.optional {
+                                        write!(take, "if {path}.is_some() != {local}.is_some() {{ return Err(WireError::Tag(u32::MAX)); }}").unwrap();
+                                        write!(apply, "if let (Some(target), Some(snapshot)) = ({path}.as_mut(), {local}) {{ target.__wire_apply(snapshot); }}").unwrap();
+                                    } else if tick_reply.is_some() {
                                         write!(apply, "if let Some(snapshot) = {local} {{ {path}.__wire_apply(snapshot); }}").unwrap();
                                     } else {
                                         write!(apply, "{path}.__wire_apply({local});").unwrap();
@@ -1137,6 +1178,16 @@ fn host_and_coverage(root: &std::path::Path) -> Result<(String, String), String>
     writeln!(report, "\nRequired gap total: {gaps}.").unwrap();
     report.push_str(include_str!("../../coverage-notes.md"));
     writeln!(code, "pub const SUBSCRIBED: u32 = {count};").unwrap();
+    let mut denied_keys: Vec<String> = super::WASM_DENIED
+        .iter()
+        .map(|(owner, name, _)| format!("{owner}::{name}"))
+        .collect();
+    denied_keys.sort();
+    writeln!(
+        code,
+        "pub const WASM_DENIED_KEYS: &[&str] = &{denied_keys:?};"
+    )
+    .unwrap();
     code.push_str("pub fn hook_id(name: &str) -> Option<mod_api::HookId> { match name {\n");
     for (variant, name) in &surface.hooks {
         writeln!(code, "{:?} => Some(mod_api::HookId::{}),", name, variant).unwrap();

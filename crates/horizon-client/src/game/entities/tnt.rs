@@ -2,7 +2,7 @@
 //! power 4, `TntRenderer` swell and white flash, and `TntBlock.useItemOn`
 //! (flint and steel / fire charge).
 use super::{Game, ray_box};
-use horizon_client::lan::playerdata::uuid_ints;
+use horizon_client::lan::playerdata::{ints_uuid, uuid_ints};
 use horizon_client::{Result, items::ItemStack, mobs::Who, text::Text};
 use horizon_core::{
     geometry::{Aabb, Vec3},
@@ -21,23 +21,36 @@ impl Game<'_> {
             .iter()
             .filter(|tnt| tnt.id != 0 && !self.same_camera_vehicle_chain(tnt.id))
             .filter_map(|tnt| {
-                let distance = ray_box(eye, direction, reach, tnt.bounds())?;
+                let bounds =
+                    self.client_copy_box(tnt.id, tnt.position, [0.98, 0.98, 0.15], tnt.bounds());
+                let distance = ray_box(eye, direction, reach, bounds)?;
                 (distance < reach).then_some((tnt, distance))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
 
-    /// `Player.attack` reaches TNT, but `PrimedTnt.hurtServer` always declines damage.
+    /// `Player.attack` reaches primed TNT, but `PrimedTnt.hurtServer`
+    /// always declines the damage.
     pub(super) fn attack_primed_tnt(&mut self, id: u32) {
         let ((_, scale, _, _), admitted) =
             self.melee_damage_with_admission("minecraft:tnt", false, Some(id));
+        self.attack_nonliving_without_damage("minecraft:tnt", scale, admitted);
+    }
+
+    /// `Player.attack` after the target declines a nonliving hit.
+    pub(super) fn attack_nonliving_without_damage(
+        &mut self,
+        kind: &str,
+        scale: f32,
+        admitted: bool,
+    ) {
         // `Player.onAttack` resets the server's charge even on a refused hit.
         self.attack_ticks = 0;
         if admitted {
             if scale > 0.9 && self.player.as_ref().is_some_and(|p| p.sprinting) {
                 self.play_at_feet("minecraft:entity.player.attack.knockback");
             }
-            self.sweep_decision(scale, false, "minecraft:tnt");
+            self.sweep_decision(scale, false, kind);
             self.play_at_feet("minecraft:entity.player.attack.nodamage");
         }
     }
@@ -126,6 +139,7 @@ impl Game<'_> {
         let uuid =
             horizon_client::save::insecure_uuid(&mut horizon_client::random_source::entity());
         self.persist.uuids.insert(self.next_entity, uuid);
+        let primer = self.tnt_player_uuid(owner, guest);
         self.tnts.push(PrimedTnt {
             ticks: 0,
             attachment_lifetime: Default::default(),
@@ -138,11 +152,13 @@ impl Game<'_> {
             velocity: Vec3::new(-rot.sin() * 0.02, f64::from(0.2f32), -rot.cos() * 0.02),
             fuse,
             on_ground: false,
+            support: Default::default(),
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             in_water: false,
             owner,
             guest,
+            primer,
             // PrimedTnt's constructor: 4 when nothing sets it.
             power: 4.0,
             used_portal: false,
@@ -159,8 +175,9 @@ impl Game<'_> {
         let t = &mut self.tnts[i];
         if let Some(fall) = t.check_fall_damage(moved.y) {
             let (id, position, bounds) = (t.id, t.position, t.bounds());
-            self.non_living_fall_on(id, position, bounds, fall);
-            self.post_landing_event(position, bounds, false);
+            let support = t.support.supporting_block;
+            self.non_living_fall_on(id, position, bounds, support, fall);
+            self.post_landing_event(position, support, false);
         }
         let blocks = world_movement!(self);
         let t = &mut self.tnts[i];
@@ -169,7 +186,7 @@ impl Game<'_> {
             blocks,
             &self.loop_context,
             t.position,
-            None,
+            t.support.supporting_block,
         );
         t.velocity = horizon_world::entity_move::scale_by_block_speed(t.velocity, factor);
         self.tnt_piston_block_effects(i, from);
@@ -186,6 +203,7 @@ impl Game<'_> {
             self.collision,
             from,
             None,
+            Some(world_movement!(self)),
         );
         let (to, bounds) = (t.position, t.bounds());
         self.entity_powder_snow_particles(from, to, bounds, known, false);
@@ -214,6 +232,7 @@ impl Game<'_> {
             entities,
         )?;
         let (id, snow) = (t.id, (t.previous, t.position, t.bounds(), t.velocity));
+        let support = t.support.supporting_block;
         // Entity.applyEffectsFromBlocks: TNT is fire immune, so it is never
         // `isOnFire` and its fire ticks are set to `-getFireImmuneTicks()`, 0.
         if let Some(horizon_core::nbt::Tag::Compound(raw)) = self.persist.raw.get_mut(&id)
@@ -223,8 +242,8 @@ impl Game<'_> {
         }
         // Entity.checkFallDamage: fallOn and HIT_GROUND after a fall, during the move.
         if let Some(fall) = landed {
-            self.non_living_fall_on(id, snow.1, snow.2, fall);
-            self.post_landing_event(snow.1, snow.2, false);
+            self.non_living_fall_on(id, snow.1, snow.2, support, fall);
+            self.post_landing_event(snow.1, support, false);
         }
         self.entity_powder_snow_particles(snow.0, snow.1, snow.2, snow.3, false);
         // Its move is filed at once, also for one about to explode.
@@ -253,6 +272,7 @@ impl Game<'_> {
         let used_portal = t.used_portal;
         let silent = self.entity_silent(id);
         let (owner, guest) = self.tnt_owner(id, owner, guest);
+        let tnt_owner = t.primer.or_else(|| self.tnt_player_uuid(owner, guest));
         let in_water = self.bounds_in_water(bounds);
         self.tnts.remove(i);
         // PrimedTnt.tick: with `tnt_explodes` off it goes away without exploding.
@@ -278,7 +298,8 @@ impl Game<'_> {
                 super::explosion::ExplosionSource::default()
                     .with_silence(silent)
                     .with_portal_proof(used_portal)
-                    .with_entity(id, "minecraft:tnt"),
+                    .with_entity(id, "minecraft:tnt")
+                    .with_tnt_owner(tnt_owner),
             )
         });
         self.combat.blast_owner = None;
@@ -294,7 +315,10 @@ impl Game<'_> {
     pub(super) fn tnt_nbt(&mut self, i: usize) -> horizon_core::nbt::Tag {
         let id = self.tnts[i].id;
         let uuid = self.uuid_for(id);
-        let owner = self.tnt_owner_uuid(self.tnts[i].owner, self.tnts[i].guest);
+        let owner = self.tnts[i]
+            .primer
+            .map(uuid_ints)
+            .or_else(|| self.tnt_owner_uuid(self.tnts[i].owner, self.tnts[i].guest));
         let t = &self.tnts[i];
         let mut tag = horizon_client::entity_nbt::tnt_to_nbt(
             t.position,
@@ -313,18 +337,17 @@ impl Game<'_> {
         self.save_portal_cooldown(id, &mut tag);
         tag
     }
+    fn tnt_player_uuid(&self, owner: Option<Who>, guest: Option<u32>) -> Option<u128> {
+        match owner {
+            Some(Who::Player) => self.player_uuid_of(guest).map(ints_uuid),
+            _ => None,
+        }
+    }
+
     /// `EntityReference.of(owner)`: the UUID of the player or mob that lit it.
     fn tnt_owner_uuid(&mut self, owner: Option<Who>, guest: Option<u32>) -> Option<[i32; 4]> {
         match owner? {
-            Who::Player => match guest {
-                Some(conn) => self
-                    .lan
-                    .as_ref()?
-                    .hub
-                    .guest(conn)
-                    .map(|g| uuid_ints(g.uuid)),
-                None => self.level.player_uuid,
-            },
+            Who::Player => self.player_uuid_of(guest),
             Who::Mob(id) if self.mobs.iter().any(|m| m.id == id) => Some(self.uuid_for(id)),
             Who::Mob(id) => self.persist.uuids.get(&id).copied(),
         }
@@ -346,14 +369,15 @@ impl Game<'_> {
     }
     /// `Explosion.getIndirectSourceEntity` of the primed TNT `id` that a
     /// blast names as its source: its owner, as `set_blast_owner` sets it.
-    pub(super) fn set_tnt_blast_owner(&mut self, id: u32) {
-        let (owner, guest) = self
+    pub(super) fn set_tnt_blast_owner(&mut self, id: u32) -> Option<u128> {
+        let (owner, guest, primer) = self
             .tnts
             .iter()
             .find(|t| t.id == id)
-            .map_or((None, None), |t| (t.owner, t.guest));
+            .map_or((None, None, None), |t| (t.owner, t.guest, t.primer));
         let (owner, guest) = self.tnt_owner(id, owner, guest);
         self.set_blast_owner(owner, guest);
+        primer.or_else(|| self.tnt_player_uuid(owner, guest))
     }
     /// `Explosion.getIndirectSourceEntity`: a blast whose cause is `owner`
     /// (a TNT's igniter, a player's projectile, a player) names it, which
@@ -403,10 +427,11 @@ impl Game<'_> {
         }
         self.mob_by_uuid(uuid).map(|m| (Who::Mob(m), None))
     }
-    /// `TntBlock.useItemOn`: flint and steel or a fire charge primes TNT.
+    /// `TntBlock.useItemOn`: flint and steel, a fire charge, or a stack with `firestarter_light`
+    /// primes TNT.
     pub(super) fn ignite_tnt(&mut self, stack: &ItemStack) -> Result<bool> {
         let item = &*stack.item;
-        if item != "minecraft:flint_and_steel" && item != "minecraft:fire_charge" {
+        if !self.stack_fire_starter(stack) {
             return Ok(false);
         }
         let Some(hit) = self.pick() else {
@@ -445,11 +470,24 @@ impl Game<'_> {
             b.set_block(level, ticks, pos, air, level_flags::UPDATE_ALL_IMMEDIATE)
         });
         self.process_level_events()?;
+        // TntBlock.useItemOn: the fire starter's own sound, drawn after the prime.
+        let fire_charge = item == "minecraft:fire_charge";
+        let sound = horizon_client::items::fire_starter_sound(fire_charge);
+        let pitch = horizon_client::items::fire_starter_pitch(fire_charge, &mut self.world.random);
+        self.play_block_use_sound(
+            sound,
+            [
+                f64::from(pos.x) + 0.5,
+                f64::from(pos.y) + 0.5,
+                f64::from(pos.z) + 0.5,
+            ],
+            pitch,
+        );
         self.swing_arm();
-        if item == "minecraft:flint_and_steel" {
-            self.damage_held(1);
-        } else {
+        if item == "minecraft:fire_charge" {
             self.consume_held();
+        } else {
+            self.damage_held(1);
         }
         self.award_stat("used", item, 1);
         Ok(true)
@@ -551,11 +589,13 @@ mod tests {
             velocity: Vec3::ZERO,
             fuse: 400,
             on_ground: false,
+            support: Default::default(),
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             in_water: false,
             owner: None,
             guest: None,
+            primer: None,
             no_gravity: true,
             power: 4.0,
             used_portal: false,
@@ -624,11 +664,13 @@ mod tests {
             velocity: Vec3::ZERO,
             fuse: 80,
             on_ground: true,
+            support: Default::default(),
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             in_water: false,
             owner: None,
             guest: None,
+            primer: None,
             power: 4.0,
             used_portal: false,
             block_state: None,
@@ -678,11 +720,13 @@ mod tests {
                 velocity: Vec3::new(1.5, 0.0, 0.0),
                 fuse: 80,
                 on_ground: true,
+                support: Default::default(),
                 fall_distance: 0.0,
                 stuck: Vec3::ZERO,
                 in_water: false,
                 owner: None,
                 guest: None,
+                primer: None,
                 power: 4.0,
                 used_portal: false,
                 block_state: None,
@@ -761,11 +805,13 @@ mod tests {
                 velocity: Vec3::new(0.2, 0.0, 0.0),
                 fuse: 80,
                 on_ground: true,
+                support: Default::default(),
                 fall_distance: 0.0,
                 stuck: Vec3::ZERO,
                 in_water: false,
                 owner: None,
                 guest: None,
+                primer: None,
                 power: 4.0,
                 used_portal: false,
                 block_state: None,
@@ -840,11 +886,13 @@ mod tests {
             velocity: Vec3::ZERO,
             fuse: 80,
             on_ground: false,
+            support: Default::default(),
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             in_water: false,
             owner: None,
             guest: None,
+            primer: None,
             power: 4.0,
             used_portal: false,
             block_state: None,
@@ -1006,11 +1054,13 @@ mod tests {
             velocity: Vec3::ZERO,
             fuse: 80,
             on_ground: false,
+            support: Default::default(),
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             in_water: false,
             owner: None,
             guest: None,
+            primer: None,
             power: 4.0,
             used_portal: false,
             block_state: None,
@@ -1115,17 +1165,21 @@ mod tests {
                 velocity: Vec3::ZERO,
                 fuse: 80,
                 on_ground: false,
+                support: Default::default(),
                 fall_distance: 3.0,
                 stuck: Vec3::ZERO,
                 in_water: false,
                 owner: None,
                 guest: None,
+                primer: None,
                 power: 4.0,
                 block_state: None,
                 size_answer: None,
             };
             let original = Some(to.subtract(from));
-            tnt.apply_effects_from_blocks(&world, &assets, &facts, &collision, from, original);
+            tnt.apply_effects_from_blocks(
+                &world, &assets, &facts, &collision, from, original, None,
+            );
             (tnt.velocity.y, tnt.fall_distance)
         };
         // Four blocks west in one move, through the column: its box ends
@@ -1191,11 +1245,13 @@ mod tests {
             velocity: Vec3::ZERO,
             fuse: 80,
             on_ground: false,
+            support: Default::default(),
             fall_distance: 0.0,
             stuck: Vec3::ZERO,
             in_water: false,
             owner: None,
             guest: None,
+            primer: None,
             power: 4.0,
             used_portal: false,
             block_state: None,
@@ -1605,7 +1661,7 @@ mod tests {
             (Some(Tag::Float((-1.5_f32).to_bits())), -2),
             (Some(Tag::Double((-1.5_f64).to_bits())), -2),
             (Some(Tag::Double(1.5_f64.to_bits())), 1),
-            (Some(Tag::Double(32768.75_f64.to_bits())), -32768),
+            (Some(Tag::Double(32768.75_f64.to_bits())), 32767),
             (Some(Tag::String("wrong_type".into())), 80),
         ];
         for (value, expected) in cases {

@@ -110,6 +110,25 @@ impl RayWorld for ColliderRays<'_, '_> {
                 );
                 return Ok(shape.moved(Vec3::new(offset[0], offset[1], offset[2])));
             }
+            if mode == RayBlockMode::Visual {
+                match horizon_client::mobs::visual_shape(data.facts, state) {
+                    horizon_client::mobs::VisualShape::Empty => return Ok(VoxelShape::empty()),
+                    horizon_client::mobs::VisualShape::Block => return Ok(VoxelShape::block()),
+                    horizon_client::mobs::VisualShape::Outline(boxes) => {
+                        let facts = data.facts.get(state);
+                        let shape = super::perspective::ray_shape_from_boxes(boxes)?;
+                        let offset = super::perspective::outline_offset(
+                            data.tables,
+                            state,
+                            p.x,
+                            p.z,
+                            facts.outline_offset,
+                        );
+                        return Ok(shape.moved(Vec3::new(offset[0], offset[1], offset[2])));
+                    }
+                    horizon_client::mobs::VisualShape::Collision => {}
+                }
+            }
         }
         // Ordinary air has no collision shape in any context: the registry lookup and the shape copy are
         // spared. A mod's contextual shape for air (`collision_context_shapes`) still goes to the registry.
@@ -183,6 +202,7 @@ impl BlockInteraction {
 #[derive(Clone, Copy, Default)]
 pub(super) struct ExplosionSource {
     silent: bool,
+    tnt_owner: Option<u128>,
     pub(super) portal_proof: bool,
     /// The entity that exploded and its kind (`Explosion.getDirectSourceEntity`), when known.
     entity: Option<(u32, &'static str)>,
@@ -190,6 +210,11 @@ pub(super) struct ExplosionSource {
     event: crate::game::sculk::BlastEventSource,
 }
 impl ExplosionSource {
+    /// Keep attribution on this blast so nested explosions cannot inherit it.
+    pub(super) fn with_tnt_owner(mut self, owner: Option<u128>) -> Self {
+        self.tnt_owner = owner;
+        self
+    }
     pub(super) fn with_silence(mut self, silent: bool) -> Self {
         self.silent = silent;
         self
@@ -961,6 +986,23 @@ impl Game<'_> {
             use horizon_world::level::LevelAccess;
             (level.min_y(), level.max_y())
         });
+        // A listener may supply the positions instead of the rays below
+        // (Carpet-style optimized explosions). It starts empty and, when the
+        // listener takes over, keeps only positions a ray could have found, once.
+        let mut given = Vec::new();
+        let mut handled = false;
+        self.native_explosion_positions(explosion, &mut given, &mut handled);
+        if handled {
+            let mut seen = HashSet::new();
+            given.retain(|pos| {
+                pos[1] >= min_y
+                    && pos[1] < max_y
+                    && (-30_000_000..30_000_000).contains(&pos[0])
+                    && (-30_000_000..30_000_000).contains(&pos[2])
+                    && seen.insert(*pos)
+            });
+            return given;
+        }
         let rules = self.blast_rules(resists, portal_proof);
         let mut set: JavaHashMap<Key, ()> = JavaHashMap::default();
         for xx in 0..16 {
@@ -1180,6 +1222,11 @@ impl Game<'_> {
         // (offset 48) before any refusal, peaceful scaling included.
         if outcome.shoulders_to_remove {
             self.remove_entities_on_shoulder();
+            // Already respawned inside the hit: clear the body's record of
+            // the same step (see `hurt_player_equipment`).
+            if let Some(p) = self.player.as_mut() {
+                p.shoulder_removal_pending = false;
+            }
         }
         if !spectator {
             let mut push = [dir[0] * power, dir[1] * power, dir[2] * power];
@@ -1268,6 +1315,7 @@ impl Game<'_> {
         damage_type: &str,
         interaction: BlockInteraction,
         blocks: &[[i32; 3]],
+        entity: Option<(u32, &'static str)>,
     ) -> Vec<(u32, [f64; 3])> {
         if radius < 1.0e-5 {
             return Vec::new();
@@ -1414,6 +1462,30 @@ impl Game<'_> {
         // entity `blast_by` names), read once for the walk as the
         // DamageSource was made.
         let damage_owner = self.blast_damage_owner(blast_by);
+        // DamageSources.explosion(direct, causing): a fresh source for the
+        // whole walk, never the outer attack that happened to start it.
+        let direct = entity
+            .map(|(id, _)| id)
+            .or(self.combat.explosion_direct)
+            .or(exploding);
+        let mut attack =
+            self.entity_attack(blast_by, direct.and_then(|id| self.level_entity(id as i32)));
+        // The guest may be in the acting player's slot, where looking up
+        // the owner of the world by entity id does not identify the guest.
+        attack.player_uuid = match damage_owner.0 {
+            Some(Who::Player) => damage_owner.1,
+            _ => None,
+        };
+        // A ticking projectile or a just-removed exploder may no longer
+        // be in the resident list. Its source still names that entity.
+        if let Some(id) = direct {
+            attack.direct = Some(id as i32);
+            if self.combat.attack().projectile == attack.direct {
+                attack.projectile = attack.direct;
+                attack.projectile_is_large_fireball =
+                    self.combat.attack().projectile_is_large_fireball;
+            }
+        }
         let mut destroyed_contents = Vec::new();
         let provenance = self.lan.as_ref().is_some_and(|lan| lan.hub.provenance_on());
         let mut gone = Vec::new();
@@ -1487,88 +1559,38 @@ impl Game<'_> {
                     _ if !hurts => {}
                     EntityHandle::Mob(i) => {
                         let hurtable = teams_allow(self, self.mob_team(self.mobs[i].id));
-                        // The player behind a crystal's or a deflected
-                        // fireball's blast (`fight.blast_by`): its `explosion`
-                        // damage source names them, for mobs too, not only
-                        // the dragon's kill credit. Read before `m` borrows
-                        // the mob.
-                        let blast_by_player = self.crystal_blast_player().is_some();
                         let m = &mut self.mobs[i];
                         // The exploding mob is the damage source's entity, so
                         // victims it kills drop its charged-creeper loot
                         // (`Creeper.killedEntity`).
                         let source = horizon_client::mobs::Damage {
                             kind,
-                            // A projectile's owner (`getIndirectSourceEntity`),
-                            // else the exploding mob itself.
-                            attacker: self
-                                .combat
-                                .explicit_explosion_cause
-                                .as_ref()
-                                .and_then(|c| c.as_ref())
-                                .filter(|c| c.player)
-                                .map(|_| Who::Player)
-                                .or_else(|| {
-                                    let player = self.combat.blast_owner_player
-                                        && self.combat.explicit_explosion_cause.is_none();
-                                    player.then_some(Who::Player)
-                                })
-                                .or_else(|| {
-                                    let player = blast_by_player
-                                        && self.combat.explicit_explosion_cause.is_none();
-                                    player.then_some(Who::Player)
-                                })
-                                .or_else(|| {
-                                    attacker
-                                        .as_ref()
-                                        .map(|&(id, _)| id)
-                                        .filter(|&o| o != m.id)
-                                        .filter(|_| {
-                                            self.combat
-                                                .explicit_explosion_cause
-                                                .as_ref()
-                                                .is_none_or(|c| {
-                                                    c.as_ref().is_some_and(|c| c.species.is_some())
-                                                })
-                                        })
-                                        .map(horizon_client::mobs::Who::Mob)
-                                }),
+                            attacker: attack.living_cause.filter(|&who| who != Who::Mob(m.id)),
                             from: Some(center),
                             attacker_species: cause,
                             // `DamageSources.explosion(direct, causing)`: the
                             // exploding entity is the direct entity even when
                             // nothing caused it (an ownerless primed TNT,
                             // cart or crystal); a bed's blast has neither.
-                            direct: self.combat.explosion_direct.is_some()
-                                || self.combat.explosion_source.is_some(),
+                            direct: direct.is_some(),
                             direct_on_fire: false,
                         };
-                        // `DamageSource.isDirect`: a blast's direct entity is the
-                        // one that exploded, so only a mob's own blast (a creeper's,
-                        // a wither's) is its causing entity's direct hit; a primed
-                        // TNT's, a projectile's or a crystal's is not.
-                        let own_blast = self.combat.blast_owner.is_none()
-                            && self.combat.explosion_owner.is_none()
-                            && self.combat.explicit_explosion_cause.is_none();
-                        m.indirect_blast = source.attacker.is_some()
-                            && !(own_blast && source.attacker == exploding.map(Who::Mob));
                         // The push resists `EXPLOSION_KNOCKBACK_RESISTANCE`
                         // (`blast_hit`), not `KNOCKBACK_RESISTANCE`: its base is
                         // 0 for every mob type, so iron golems and ravagers are pushed.
                         let victim = m.id;
                         let hurt = hurt_mob(
-                            crate::game::entity::damage_level_of!(self, scoped),
+                            crate::game::entity::damage_level_of!(self, &attack),
                             m,
                             hurtable,
                             cause,
                             (amount, source),
                         );
-                        self.mobs[i].indirect_blast = false;
                         self.settle_creaking_hurt(victim);
                         if hurt {
                             if source.attacker == Some(Who::Player) {
-                                let guest = self.combat.blast_guest;
-                                if let Some(uuid) = self.player_uuid_of(guest) {
+                                let guest = damage_owner.2;
+                                if let Some(uuid) = attack.player_uuid {
                                     self.last_hurt_by_player.insert(
                                         victim,
                                         crate::game::combat::PlayerCredit(
@@ -1906,7 +1928,11 @@ impl Game<'_> {
         self.native_explosion_start(start, &mut cancel);
         cancel
     }
-    /// Paintings and cushions in reach (`BlockAttachedEntity.hurtServer`).
+    /// Paintings and cushions in reach. No `isInvulnerableToBase` refusal:
+    /// vanilla's blast kills blocklike entities without going through
+    /// `hurtServer`, so a saved-`Invulnerable` painting breaks to an
+    /// ownerless blast too (the frame-projectile parity harness's blast
+    /// lanes); cushions take the same loop.
     fn explosion_breaks_hanging(&mut self, center: [f64; 3], diameter: f64) {
         let mut i = 0;
         while i < self.paintings.len() {
@@ -2136,9 +2162,15 @@ impl Game<'_> {
         // (its own detonate, a nested `level_explode`) keeps its own list.
         let outer = std::mem::take(&mut self.combat.blast_hit_list);
         let outer_ids = std::mem::take(&mut self.combat.blast_hit_ids);
-        self.explosion_detonate(center, radius, &mut targets);
-        let pushed =
-            self.explosion_hurt_entities(center, radius, damage_type, interaction, &targets);
+        self.explosion_detonate(center, radius, source.tnt_owner, &mut targets);
+        let pushed = self.explosion_hurt_entities(
+            center,
+            radius,
+            damage_type,
+            interaction,
+            &targets,
+            source.entity,
+        );
         self.combat.blast_hit_list = outer;
         self.combat.blast_hit_ids = outer_ids;
         self.explosion_block_step(&mut targets, radius, interaction, fire, &start)?;
@@ -2336,10 +2368,18 @@ impl Game<'_> {
             // tables' survives_explosion and explosion_decay draw from their
             // random sequence.
             let decay = (interaction == BlockInteraction::DestroyWithDecay).then_some(radius);
-            let place = self.loot_place_with_block(
+            let block_entity = self.loot_block_entity(pos, &name);
+            let implicit = block_entity
+                .as_ref()
+                .and_then(|_| self.mod_entity_components(pos));
+            let mut place = self.loot_place_with_block(
                 pos.map(|v| f64::from(v) + 0.5),
-                self.loot_block_entity(pos, &name),
+                block_entity,
                 Some(state),
+            );
+            crate::game::api_values::add_implicit_components(
+                &mut place.block_entity_components,
+                implicit,
             );
             // `Explosion.getDirectSourceEntity`.
             let entity = self
@@ -2577,6 +2617,7 @@ impl Game<'_> {
                     "minecraft:explosion",
                     BlockInteraction::Destroy,
                     &[],
+                    None,
                 );
                 let mut remaining: Vec<_> = self
                     .dropped
@@ -3079,6 +3120,7 @@ mod tests {
             armor_toughness: 0.0,
             knockback_resistance: 0.0,
             jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
             attributes: Default::default(),
             item_stack_limits: Default::default(),
             attribute_bounds: Default::default(),
@@ -3508,6 +3550,77 @@ mod tests {
                 f64::from(m.height())
             );
         }
+    }
+
+    /// A listener supplies the blast's block positions: the ray walk is skipped
+    /// and only the given positions are hit.
+    #[test]
+    #[ignore = "daily"]
+    fn a_listener_supplies_the_explosion_positions() {
+        use crate::game::native_entity_refs::tests::with_game;
+        struct Positions {
+            seen: std::sync::Arc<std::sync::Mutex<Option<(String, [f64; 3], f32)>>>,
+        }
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for Positions {
+            fn explosion_positions(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::ExplosionPositionsEvent<'_>,
+            ) -> mod_api::Flow {
+                *self.seen.lock().unwrap() = Some((
+                    event.explosion.dimension.to_string(),
+                    event.explosion.center,
+                    event.explosion.radius,
+                ));
+                event.blocks.clear();
+                // [2, 64, 1] is out of reach of the rays: only the listener can hit it.
+                event.blocks.push([2, 64, 1]);
+                mod_api::Flow::Cancel
+            }
+        }
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "positions",
+            Box::new(Positions {
+                seen: std::sync::Arc::clone(&seen),
+            }),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                game.world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+                );
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                for pos in [[1, 64, 1], [2, 64, 1]] {
+                    game.world.set(pos[0], pos[1], pos[2], stone).unwrap();
+                }
+                game.explode(None, [1.5, 64.5, 1.5], 3.0, ExplosionSource::default())
+                    .unwrap();
+                assert_eq!(
+                    *seen.lock().unwrap(),
+                    Some(("minecraft:overworld".to_string(), [1.5, 64.5, 1.5], 3.0)),
+                    "the listener receives the ExplosionStart context"
+                );
+                assert_eq!(
+                    game.world.block(2, 64, 1),
+                    game.world.air,
+                    "the listener's position is hit"
+                );
+                assert_eq!(
+                    game.world.block(1, 64, 1),
+                    stone,
+                    "only the given position is hit"
+                );
+            });
+        });
     }
 }
 

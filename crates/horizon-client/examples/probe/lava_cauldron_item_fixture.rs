@@ -76,6 +76,7 @@ pub fn main() -> horizon_client::Result<()> {
             previous: position,
             velocity: Vec3::ZERO,
             on_ground: false,
+            support: Default::default(),
             age: 0,
             pickup_delay: 0,
             bob_offset: 0.0,
@@ -96,7 +97,7 @@ pub fn main() -> horizon_client::Result<()> {
                 item.burning_tick(in_lava, &can_hurt);
             }
             if item.health > 0 {
-                item.environment_tick(&world, &facts, assets.registry, &can_hurt, false);
+                item.environment_tick(&world, &facts, &can_hurt, false);
             }
             output.push_str(&format!(
                 "\t{},{},{}",

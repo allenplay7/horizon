@@ -5,12 +5,14 @@ pub(crate) mod block_state_definition;
 // hidden: a module of game-side types; mods use their re-exports
 #[doc(hidden)]
 pub mod camera;
+pub(crate) mod client_folder;
 pub(crate) mod client_reload;
 pub(crate) mod client_session;
 pub(crate) mod closing_save;
 // hidden: module of an API-owned HUD value; mods use the re-export
 #[doc(hidden)]
 pub mod contextual_bar;
+pub(crate) mod cursor_shape;
 pub(crate) mod debug_entries;
 pub(crate) mod dynamic_texture;
 pub(crate) mod entity_layers;
@@ -40,6 +42,7 @@ pub mod hud_layout;
 #[doc(hidden)]
 pub mod hud_mode;
 pub(crate) mod input_glyph;
+pub(crate) mod item_extensions;
 pub(crate) mod kept_models;
 pub(crate) mod key_mapping;
 pub(crate) mod keyframe_animation;
@@ -47,6 +50,7 @@ pub(crate) mod loading_overlay;
 // hidden: a module of game-side types; mods use their re-exports
 #[doc(hidden)]
 pub mod mesher;
+pub(crate) mod mod_post_effect;
 pub(crate) mod model_instance;
 pub(crate) mod model_layers;
 pub(crate) mod model_loader;
@@ -73,13 +77,16 @@ pub(crate) mod render_pipeline;
 pub(crate) mod replay;
 pub(crate) mod scene;
 pub(crate) mod screen;
+pub(crate) mod screen_action;
 pub(crate) mod screen_slot_refusal;
 pub(crate) mod screenshot;
 pub(crate) mod skull_models;
+pub(crate) mod sound_effects;
 pub(crate) mod special_model_renderers;
 pub(crate) mod star_mesh;
 pub(crate) mod terrain_draw;
 pub(crate) mod title_request;
+pub(crate) mod toasts;
 pub(crate) mod types;
 /// Buttons and text fields for mod screens.
 pub mod widgets;

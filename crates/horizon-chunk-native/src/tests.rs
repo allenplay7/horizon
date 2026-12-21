@@ -139,6 +139,8 @@ fn proto(chunk: Chunk) -> NamedTag {
             decorated: true,
             block_entities: Vec::new(),
             entities: Vec::new(),
+            noise_biomes: None,
+            retrogen: None,
         },
         context.registry,
         context.biomes,
@@ -428,6 +430,76 @@ fn native_world_creation_refuses_an_existing_chunk_without_metadata() {
 }
 
 #[test]
+fn a_rejected_native_chunk_keeps_its_delta_and_only_it_needs_another_save() {
+    let dir = tempfile::tempdir().unwrap();
+    save::Level::default().write_new_native(dir.path()).unwrap();
+    let native = factory();
+    let open = || {
+        let backend = native(dir.path(), dir.path(), SHAPE).unwrap().unwrap();
+        SaveDir::with_backend(dir.path().to_owned(), SHAPE, backend)
+    };
+    let context = context();
+    let biomes = Arc::new(context.biomes.clone());
+    use horizon_chunk_store::vfs::{RealVfs, SyncMode};
+    let backend = Arc::new(
+        NativeBackend::open(
+            Arc::new(RealVfs::new(SyncMode::Full)),
+            &dir.path().join(STORE_DIR),
+            SHAPE,
+            Arc::default(),
+        )
+        .unwrap(),
+    );
+    let save = SaveDir::with_backend(dir.path().to_owned(), SHAPE, backend.clone());
+    let mut target = chunk(TARGET, 1);
+    let write = |chunks: &[Arc<Chunk>]| {
+        save.save_later(chunks, context.registry, &biomes).unwrap();
+        save.flush().unwrap();
+    };
+    write(&[Arc::new(target.clone())]);
+    change(&mut target, 99);
+    write(&[Arc::new(target.clone())]);
+    assert!(backend.store.contains_key(part(TARGET)).unwrap());
+    let previous = bytes(&export(&target));
+    change(&mut target, 100);
+    Arc::make_mut(target.saved.as_mut().unwrap())
+        .root
+        .insert("example:bad".into(), Tag::End);
+    let batch = [
+        Arc::new(chunk(ANCHOR, 10)),
+        Arc::new(target),
+        Arc::new(chunk((-1, 3), 12)),
+        Arc::new(chunk((0, 3), 13)),
+    ];
+    write(&batch);
+    assert_eq!(save.failed_chunk_writes(), [TARGET].into_iter().collect());
+    assert_eq!(save.pending_writes(), 1);
+    assert_eq!(
+        save.read_record("region", TARGET.0, TARGET.1)
+            .unwrap()
+            .tag
+            .get("LastUpdate"),
+        Some(&Tag::Long(100))
+    );
+    assert!(backend.store.contains_key(part(TARGET)).unwrap());
+    drop(save);
+    drop(backend);
+
+    let reopened = open();
+    for snapshot in &batch {
+        let at = (snapshot.x, snapshot.z);
+        let actual = reopened
+            .load(at.0, at.1, context.registry, &biomes)
+            .unwrap();
+        if at == TARGET {
+            assert_eq!(bytes(&export(&actual)), previous);
+        } else {
+            assert_eq!(bytes(&export(&actual)), bytes(&export(snapshot)));
+        }
+    }
+}
+
+#[test]
 fn replacements_remove_delta_and_route_native_deleted_and_proto_reads() {
     let backend = open(Arc::new(SimVfs::new()));
     let initial = pair_with_delta(&backend, TARGET, 1);
@@ -512,6 +584,9 @@ fn region_listing_uses_one_index_and_only_lists_base_records() {
     assert_eq!(backend.region_chunks(0, 0).unwrap(), [(0, 0)]);
     assert!(backend.region_chunks(7, 7).unwrap().is_empty());
     assert_eq!(probe.lists.load(Ordering::Relaxed), lists);
+    let mut saved = backend.saved_chunk_positions().unwrap();
+    saved.sort_unstable();
+    assert_eq!(saved, [TARGET, (0, 0)]);
 }
 
 #[test]
@@ -664,6 +739,7 @@ fn write_and_sync_faults_latch_and_reopen_on_the_durable_base() {
         assert!(backend.load_chunk(TARGET.0, TARGET.1, &context()).is_err());
         assert!(backend.read_tag("region", TARGET.0, TARGET.1).is_err());
         assert!(backend.region_chunks(-1, 0).is_err());
+        assert!(backend.saved_chunk_positions().is_err());
         let mut tracker = backend.tracker.lock().unwrap();
         let record = tracker.encode(&target, None, &context()).unwrap().record;
         assert!(
@@ -975,7 +1051,7 @@ fn an_unknown_terrain_status_latches_on_full_and_proto_reads() {
         let Tag::Compound(root) = &mut tag.tag else {
             unreachable!()
         };
-        root.insert("Status".into(), Tag::String("minecraft:unknown".into()));
+        root.insert("status".into(), Tag::String("minecraft:unknown".into()));
         write(&tag).unwrap();
         if load_proto {
             assert!(
@@ -1009,7 +1085,7 @@ fn undecodable_native_full_and_proto_records_latch() {
         let Tag::Compound(root) = &mut tag.tag else {
             unreachable!()
         };
-        root.insert("Status".into(), Tag::String(":full".into()));
+        root.insert("status".into(), Tag::String(":full".into()));
         backend
             .write("region", &[(TARGET, BackendRecord::Tag(&tag))])
             .unwrap();
@@ -1035,7 +1111,7 @@ fn undecodable_native_full_and_proto_records_latch() {
         let Tag::Compound(early_root) = &mut early.tag else {
             unreachable!()
         };
-        early_root.insert("Status".into(), Tag::String("minecraft:biomes".into()));
+        early_root.insert("status".into(), Tag::String("minecraft:biomes".into()));
         backend
             .write("region", &[(ANCHOR, BackendRecord::Tag(&early))])
             .unwrap();
@@ -1294,7 +1370,13 @@ fn maintenance_failure_acknowledges_synced_batch_and_stops_later_operations() {
             .write("entities", &[((2, 0), BackendRecord::Tag(&large))])
             .is_err()
     );
-    drop(backend);
+    // No writes need to reach a stopped backend for a barrier to fail.
+    let dir = tempfile::tempdir().unwrap();
+    let save = SaveDir::with_backend(dir.path().to_owned(), SHAPE, Arc::new(backend));
+    let error = save.flush().unwrap_err().to_string();
+    assert!(error.contains("post-commit maintenance"), "{error}");
+    assert!(save.writes_finished().is_err());
+    drop(save);
     let reopened = open(probe.sim.clone());
     assert!(reopened.read_tag("entities", 0, 0).unwrap().is_none());
     assert_eq!(
@@ -1666,5 +1748,359 @@ fn seeded_power_cuts_preserve_acknowledged_records_and_never_mix_versions() {
     assert!(interrupted.into_iter().all(|count| count > 0));
     eprintln!(
         "{SEEDS} cut seeds, {acknowledged:?} acknowledged and {interrupted:?} interrupted by operation"
+    );
+}
+
+#[test]
+fn structure_frontiers_are_frozen_per_dimension_and_reject_incomplete_scans() {
+    use horizon_client_lib::save::dimension_dir;
+    install_once();
+    let tmp = tempfile::tempdir().unwrap();
+    let open = |id| SaveDir::new(dimension_dir(tmp.path(), id), LevelShape::OVERWORLD);
+    let first = open("a_b:c");
+    let second = open("a:b_c");
+    let origin = horizon_core::position::ChunkPos::new(0, 0);
+    assert!(
+        first
+            .structure_seed_selector(tmp.path(), "a_b:c", 1)
+            .unwrap()
+            .applies(origin)
+    );
+    for save in [&first, &second] {
+        let region = save.root.join("region");
+        std::fs::create_dir_all(&region).unwrap();
+        std::fs::write(region.join("r.0.0.mca"), [0; 128]).unwrap();
+    }
+    // A restart uses the original empty snapshot even after the store changes.
+    assert!(
+        open("a_b:c")
+            .structure_seed_selector(tmp.path(), "a_b:c", 1)
+            .unwrap()
+            .applies(origin)
+    );
+    assert!(
+        second
+            .structure_seed_selector(tmp.path(), "a:b_c", 1)
+            .is_err()
+    );
+    let mut header = [0; 4096];
+    header[..4].copy_from_slice(&[0, 0, 2, 1]);
+    std::fs::write(second.root.join("region/r.0.0.mca"), header).unwrap();
+    let frontier = second
+        .structure_seed_selector(tmp.path(), "a:b_c", 1)
+        .unwrap();
+    assert!(!frontier.applies(horizon_core::position::ChunkPos::new(10, -10)));
+    assert!(frontier.applies(horizon_core::position::ChunkPos::new(11, -10)));
+}
+
+fn test_registry(facts: &[u8]) -> BlockRegistry {
+    BlockRegistry::from_facts_json_bytes(facts).unwrap().0
+}
+
+fn test_biomes(names: &[&str]) -> Biomes {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data/minecraft/worldgen/biome");
+    fs::create_dir_all(&path).unwrap();
+    for name in names {
+        fs::write(path.join(format!("{name}.json")), "{}").unwrap();
+    }
+    Biomes::load_for_server(&ResourceRoot::directory(dir.path().to_path_buf())).unwrap()
+}
+
+#[test]
+fn persists_registry_maps_and_remaps_across_reopens_and_mixed_registries() {
+    let vfs = Arc::new(SimVfs::default());
+
+    // Session 1 (R1): write chunk A (with a delta) and chunk B.
+    let backend1 = open(vfs.clone());
+    let mut chunk_a = chunk(TARGET, 101);
+    Arc::make_mut(&mut chunk_a.sections[0]).blocks.set(0, 2); // chest
+    Arc::make_mut(&mut chunk_a.sections[0]).blocks.set(1, 3); // comparator
+    backend1
+        .write(
+            "region",
+            &[(TARGET, BackendRecord::Chunk(&chunk_a, context(), None))],
+        )
+        .unwrap();
+    Arc::make_mut(&mut chunk_a.sections[1]).blocks.set(7, 4); // trial_spawner -> delta
+    backend1
+        .write(
+            "region",
+            &[(TARGET, BackendRecord::Chunk(&chunk_a, context(), None))],
+        )
+        .unwrap();
+    assert!(backend1.store.contains_key(part(TARGET)).unwrap());
+
+    let mut chunk_b = chunk(ANCHOR, 202);
+    Arc::make_mut(&mut chunk_b.sections[0]).blocks.set(0, 1); // stone
+    Arc::make_mut(&mut chunk_b.sections[0]).blocks.set(1, 4); // trial_spawner
+    backend1
+        .write(
+            "region",
+            &[(ANCHOR, BackendRecord::Chunk(&chunk_b, context(), None))],
+        )
+        .unwrap();
+    drop(backend1);
+
+    // Session 2 (R2): reordered and extended blocks + biomes.
+    let reg2 = test_registry(
+        br#"{"states":[
+            ["minecraft:air",true,false,"",{"id":"minecraft:air"}],
+            ["minecraft:oak_planks",false,false,"",{"id":"minecraft:oak_planks"}],
+            ["minecraft:trial_spawner",false,false,"",{"id":"minecraft:trial_spawner"}],
+            ["minecraft:comparator",false,false,"",{"id":"minecraft:comparator"}],
+            ["minecraft:chest",false,false,"",{"id":"minecraft:chest"}],
+            ["minecraft:stone",false,false,"",{"id":"minecraft:stone"}]
+        ],"defaults":{"minecraft:air":0,"minecraft:oak_planks":1,"minecraft:trial_spawner":2,"minecraft:comparator":3,"minecraft:chest":4,"minecraft:stone":5}}"#,
+    );
+    let biomes2 = test_biomes(&["desert", "plains"]);
+    let ctx2 = BackendContext {
+        registry: &reg2,
+        biomes: &biomes2,
+        tables: None,
+        shape: SHAPE,
+    };
+
+    let backend2 = open(vfs.clone());
+    let BackendChunk::Chunk(loaded_a) = backend2
+        .load_chunk(TARGET.0, TARGET.1, &ctx2)
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected native chunk");
+    };
+    assert_eq!(loaded_a.sections[0].blocks.get(0), 4); // chest
+    assert_eq!(loaded_a.sections[0].blocks.get(1), 3); // comparator
+    assert_eq!(loaded_a.sections[1].blocks.get(7), 2); // trial_spawner (from R1 delta)
+    assert_eq!(
+        loaded_a.sections[0].biomes.get(0),
+        u32::from(biomes2.id("minecraft:plains"))
+    );
+
+    // Re-save chunk B under R2 (store now holds mixed R1 + R2 records).
+    let BackendChunk::Chunk(mut loaded_b) = backend2
+        .load_chunk(ANCHOR.0, ANCHOR.1, &ctx2)
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected native chunk");
+    };
+    assert_eq!(loaded_b.sections[0].blocks.get(0), 5); // stone
+    assert_eq!(loaded_b.sections[0].blocks.get(1), 2); // trial_spawner
+    Arc::make_mut(&mut loaded_b.sections[0]).blocks.set(2, 1); // oak_planks (R2-only)
+    backend2
+        .write(
+            "region",
+            &[(ANCHOR, BackendRecord::Chunk(&loaded_b, ctx2, None))],
+        )
+        .unwrap();
+    drop(backend2);
+
+    // Session 3 (R3): yet another order; both untouched R1 chunk A and R2 chunk B remap cleanly.
+    let reg3 = test_registry(
+        br#"{"states":[
+            ["minecraft:air",true,false,"",{"id":"minecraft:air"}],
+            ["minecraft:stone",false,false,"",{"id":"minecraft:stone"}],
+            ["minecraft:oak_planks",false,false,"",{"id":"minecraft:oak_planks"}],
+            ["minecraft:chest",false,false,"",{"id":"minecraft:chest"}],
+            ["minecraft:trial_spawner",false,false,"",{"id":"minecraft:trial_spawner"}],
+            ["minecraft:comparator",false,false,"",{"id":"minecraft:comparator"}]
+        ],"defaults":{"minecraft:air":0,"minecraft:stone":1,"minecraft:oak_planks":2,"minecraft:chest":3,"minecraft:trial_spawner":4,"minecraft:comparator":5}}"#,
+    );
+    let biomes3 = test_biomes(&["forest", "plains", "desert"]);
+    let ctx3 = BackendContext {
+        registry: &reg3,
+        biomes: &biomes3,
+        tables: None,
+        shape: SHAPE,
+    };
+
+    let backend3 = open(vfs);
+    let BackendChunk::Chunk(mut a3) = backend3
+        .load_chunk(TARGET.0, TARGET.1, &ctx3)
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected native chunk");
+    };
+    assert_eq!(a3.sections[0].blocks.get(0), 3); // chest
+    assert_eq!(a3.sections[0].blocks.get(1), 5); // comparator
+    assert_eq!(a3.sections[1].blocks.get(7), 4); // trial_spawner
+
+    let BackendChunk::Chunk(b3) = backend3
+        .load_chunk(ANCHOR.0, ANCHOR.1, &ctx3)
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected native chunk");
+    };
+    assert_eq!(b3.sections[0].blocks.get(0), 1); // stone
+    assert_eq!(b3.sections[0].blocks.get(1), 4); // trial_spawner
+    assert_eq!(b3.sections[0].blocks.get(2), 2); // oak_planks
+
+    // Saving remapped chunk A under R3 replaces the R1 base + drops the old R1 delta.
+    Arc::make_mut(&mut a3.sections[0]).blocks.set(3, 2); // oak_planks
+    backend3
+        .write("region", &[(TARGET, BackendRecord::Chunk(&a3, ctx3, None))])
+        .unwrap();
+    assert!(!backend3.store.contains_key(part(TARGET)).unwrap());
+}
+
+#[test]
+fn power_cut_never_leaves_native_chunk_without_its_registry_map() {
+    let reg2 = test_registry(
+        br#"{"states":[
+            ["minecraft:air",true,false,"",{"id":"minecraft:air"}],
+            ["minecraft:trial_spawner",false,false,"",{"id":"minecraft:trial_spawner"}],
+            ["minecraft:comparator",false,false,"",{"id":"minecraft:comparator"}],
+            ["minecraft:chest",false,false,"",{"id":"minecraft:chest"}],
+            ["minecraft:stone",false,false,"",{"id":"minecraft:stone"}]
+        ],"defaults":{"minecraft:air":0,"minecraft:trial_spawner":1,"minecraft:comparator":2,"minecraft:chest":3,"minecraft:stone":4}}"#,
+    );
+    let biomes2 = test_biomes(&["desert", "plains"]);
+    let ctx2 = BackendContext {
+        registry: &reg2,
+        biomes: &biomes2,
+        tables: None,
+        shape: SHAPE,
+    };
+
+    let mut sample = chunk(TARGET, 77);
+    Arc::make_mut(&mut sample.sections[0]).blocks.set(0, 2); // chest
+    Arc::make_mut(&mut sample.sections[0]).blocks.set(1, 1); // stone
+
+    let mut acknowledged = 0usize;
+    let mut interrupted = 0usize;
+    for offset in 1..60u64 {
+        for (i, mode) in [Crash::LoseAll, Crash::KeepAll, Crash::Random]
+            .into_iter()
+            .enumerate()
+        {
+            let mut rng = Rng::new(offset * 10 + i as u64);
+            let vfs = Arc::new(SimVfs::default());
+            let backend = open(vfs.clone());
+            vfs.lose_power_after(offset);
+            let ok = backend
+                .write(
+                    "region",
+                    &[(TARGET, BackendRecord::Chunk(&sample, context(), None))],
+                )
+                .is_ok();
+            if ok {
+                acknowledged += 1;
+            } else {
+                interrupted += 1;
+            }
+            vfs.lose_power_after(0);
+            drop(backend);
+
+            let replay = open(Arc::new(vfs.crash(mode, &mut rng)));
+            match replay.load_chunk(TARGET.0, TARGET.1, &ctx2).unwrap() {
+                None => assert!(!ok, "acknowledged write lost at offset {offset}, {mode:?}"),
+                Some(BackendChunk::Chunk(loaded)) => {
+                    assert_eq!(loaded.sections[0].blocks.get(0), 3); // chest in reg2
+                    assert_eq!(loaded.sections[0].blocks.get(1), 4); // stone in reg2
+                }
+                Some(BackendChunk::Tag(_)) => panic!("expected native chunk"),
+            }
+        }
+    }
+    assert!(acknowledged > 0 && interrupted > 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn registry_store_refuses_symlinks_and_reads_read_only_maps() {
+    use horizon_chunk_store::vfs::{RealVfs, SyncMode};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store_root = dir.path().join(STORE_DIR);
+    std::fs::create_dir_all(&store_root).unwrap();
+    let outside = dir.path().join("outside.txt");
+    std::fs::write(&outside, b"do not touch").unwrap();
+
+    let ctx1 = context();
+    let [blocks_hash, _, _] = ChunkCodec::new(Codec::default())
+        .table_hashes(&ctx1)
+        .unwrap();
+    let map_name = format!("reg.blocks.{blocks_hash:016x}.bin");
+    let tmp_path = store_root.join(format!(".{map_name}.tmp"));
+    symlink(&outside, &tmp_path).unwrap();
+
+    let vfs: Arc<dyn Vfs> = Arc::new(RealVfs::new(SyncMode::None));
+    let backend = NativeBackend::open(vfs.clone(), &store_root, SHAPE, Arc::default()).unwrap();
+    let mut sample = chunk(TARGET, 11);
+    Arc::make_mut(&mut sample.sections[0]).blocks.set(0, 2); // chest
+    backend
+        .write(
+            "region",
+            &[(TARGET, BackendRecord::Chunk(&sample, ctx1, None))],
+        )
+        .unwrap();
+    drop(backend);
+
+    // Planting a symlink at the temporary staging path must not truncate or overwrite its target.
+    assert_eq!(std::fs::read(&outside).unwrap(), b"do not touch");
+
+    // Make the persisted block map read-only and verify read-only remapping succeeds without write access.
+    let map_path = store_root.join(&map_name);
+    let mut perms = std::fs::metadata(&map_path).unwrap().permissions();
+    perms.set_mode(0o444);
+    std::fs::set_permissions(&map_path, perms).unwrap();
+
+    let reg2 = test_registry(
+        br#"{"states":[
+            ["minecraft:air",true,false,"",{"id":"minecraft:air"}],
+            ["minecraft:stone",false,false,"",{"id":"minecraft:stone"}],
+            ["minecraft:trial_spawner",false,false,"",{"id":"minecraft:trial_spawner"}],
+            ["minecraft:chest",false,false,"",{"id":"minecraft:chest"}],
+            ["minecraft:comparator",false,false,"",{"id":"minecraft:comparator"}]
+        ],"defaults":{"minecraft:air":0,"minecraft:stone":1,"minecraft:trial_spawner":2,"minecraft:chest":3,"minecraft:comparator":4}}"#,
+    );
+    let ctx2 = BackendContext {
+        registry: &reg2,
+        ..context()
+    };
+    let ro_options = SectorOptions {
+        read_only: true,
+        ..SectorOptions::default()
+    };
+    let ro_store = SectorStore::open(vfs.clone(), &store_root, ro_options).unwrap();
+    let ro_backend = NativeBackend::from_store(
+        ro_store,
+        vfs.clone(),
+        &store_root,
+        SHAPE,
+        Arc::default(),
+        true,
+    );
+    let BackendChunk::Chunk(loaded) = ro_backend
+        .load_chunk(TARGET.0, TARGET.1, &ctx2)
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected native chunk");
+    };
+    assert_eq!(loaded.sections[0].blocks.get(0), 3); // chest in reg2
+    drop(ro_backend);
+
+    // Replacing the map file with a symlink must be refused on load.
+    let mut rw_perms = std::fs::metadata(&map_path).unwrap().permissions();
+    rw_perms.set_mode(0o644);
+    std::fs::set_permissions(&map_path, rw_perms).unwrap();
+    std::fs::remove_file(&map_path).unwrap();
+    symlink(&outside, &map_path).unwrap();
+
+    let ro_store = SectorStore::open(vfs.clone(), &store_root, ro_options).unwrap();
+    let ro_backend =
+        NativeBackend::from_store(ro_store, vfs, &store_root, SHAPE, Arc::default(), true);
+    let Err(error) = ro_backend.load_chunk(TARGET.0, TARGET.1, &ctx2) else {
+        panic!("expected symlinked map file to be refused");
+    };
+    let err = error.to_string();
+    assert!(
+        err.contains("not a regular file"),
+        "expected regular-file error, got: {err}"
     );
 }

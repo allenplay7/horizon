@@ -186,7 +186,7 @@ fn allowed_while_running(words: &[&str]) -> bool {
             | ["studio", "replay" | "record", "status"]
             | ["profile", "status"]
             | ["profile", "client" | "server", "status"]
-            | ["lan" | "friends" | "pad", "status"]
+            | ["lan" | "friends" | "pad" | "camera", "status"]
             | ["profile", "status", "--side", "client" | "server"]
             | ["book" | "emote" | "gpu-passes" | "trace"]
             | ["render-capture" | "parallel-tick" | "gpu-culling"]
@@ -1976,6 +1976,7 @@ mod tests {
             &["lan", "status"],
             &["friends", "status"],
             &["pad", "status"],
+            &["camera", "status"],
             &["profile", "server", "status"],
             &["profile", "status", "--side", "client"],
             &["trace"],
@@ -1999,6 +2000,8 @@ mod tests {
             &["lan", "close"],
             &["friends", "stop"],
             &["pad", "release"],
+            &["camera", "off"],
+            &["camera", "path", "play"],
             &["profile", "server", "start"],
             &["trace", "out.hzperf"],
             &["gpu-passes", "on"],
@@ -2752,10 +2755,8 @@ mod tests {
                 spawn: play::SpawnInfo {
                     dimension_type: 0,
                     dimension: "minecraft:overworld".into(),
-                    seed: 0,
                     game_type: 0,
                     previous_game_type: None,
-                    debug: false,
                     flat: false,
                     last_death: None,
                     portal_cooldown: 0,
@@ -2779,6 +2780,7 @@ mod tests {
                     path: play::PositionPath::Linear([x, 64.0, 0.0]),
                     yaw: 0.0,
                     pitch: 0.0,
+                    head_yaw: 0.0,
                     on_ground: true,
                 }),
             );

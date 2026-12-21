@@ -290,6 +290,7 @@ fn terrain_source_cpu_multipart_and_waterlogged_faces_keep_their_owner() {
     let mut mesher = Mesher {
         hidden_states: &[],
         part_tables: Default::default(),
+        model_data: &[],
         nether_shading: false,
         shader_pack_lighting: false,
         separate_ao: false,
@@ -723,7 +724,7 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
         let block = ((idx * 5 + 1) % 16) as u8;
         *cell = (sky << 4) | block;
     }
-    std::sync::Arc::make_mut(&mut chunk.sections[0]).light = crate::chunk::Light::Full(light);
+    std::sync::Arc::make_mut(&mut chunk.sections[0]).light = crate::chunk::Light::full(&light);
 
     let region = [
         [None, None, None],
@@ -734,6 +735,7 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
         let mut mesher = Mesher {
             hidden_states: &[],
             part_tables: Default::default(),
+            model_data: &[],
             nether_shading: false,
             shader_pack_lighting: false,
             separate_ao,
@@ -1047,6 +1049,7 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
         let mut mesher = Mesher {
             hidden_states: &[],
             part_tables: Default::default(),
+            model_data: &[],
             nether_shading: false,
             shader_pack_lighting: false,
             separate_ao: false,
@@ -1375,6 +1378,7 @@ fn hidden_row_bypass_preserves_geometry_block_entities_and_lights() {
     let make_mesher = |hidden_states: &'static [bool], leaf_culling: LeafCullingMode| Mesher {
         hidden_states,
         part_tables: Default::default(),
+        model_data: &[],
         nether_shading: false,
         shader_pack_lighting: false,
         separate_ao: false,

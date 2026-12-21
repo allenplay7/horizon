@@ -215,6 +215,33 @@ impl Game<'_> {
         }
     }
 
+    /// Resident general entity rows, as Horizon clients track them: position,
+    /// rotation, velocity, and `Entity.DATA_CUSTOM_NAME` /
+    /// `DATA_CUSTOM_NAME_VISIBLE`.
+    pub(super) fn lan_general_states(&self, out: &mut States, after: u32) {
+        if self.resident_entities.general.rows.is_empty() {
+            return;
+        }
+        let catalog = crate::game::general::general_type_catalog();
+        for row in self
+            .resident_entities
+            .general
+            .rows
+            .iter()
+            .filter(|r| r.id > after)
+        {
+            let kind = catalog.key(row.type_slot);
+            let e = out.add(row.id as i32, ints_uuid(row.uuid), kind);
+            e.position = [row.position.x, row.position.y, row.position.z];
+            e.yaw = row.rotation[0];
+            e.pitch = row.rotation[1];
+            e.head_yaw = row.rotation[0];
+            e.velocity = [row.velocity.x, row.velocity.y, row.velocity.z];
+            e.general = true;
+            general_row_meta(row, &mut e.meta, &mut e.defaults);
+        }
+    }
+
     /// Boats, minecarts, armor stands, item frames, paintings and the
     /// entities kept unsimulated, as guests track them.
     pub(super) fn lan_object_states(
@@ -616,33 +643,6 @@ impl Game<'_> {
             }
         });
     }
-    /// General entities (`GeneralRow`) as guests track them: position,
-    /// rotation, velocity, and `Entity.DATA_CUSTOM_NAME` /
-    /// `DATA_CUSTOM_NAME_VISIBLE`.
-    pub(super) fn lan_general_states(&self, out: &mut States, after: u32) {
-        let catalog = super::general::general_type_catalog();
-        for row in self
-            .resident_entities
-            .general
-            .rows
-            .iter()
-            .filter(|row| row.id > after)
-        {
-            let p = row.position;
-            let e = add_state(
-                out,
-                row.id,
-                catalog.key(row.type_slot),
-                [p.x, p.y, p.z],
-                row.rotation[0],
-                false,
-            );
-            e.pitch = row.rotation[1];
-            e.head_yaw = row.rotation[0];
-            e.velocity = [row.velocity.x, row.velocity.y, row.velocity.z];
-            general_row_meta(row, &mut e.meta, &mut e.defaults);
-        }
-    }
     /// [`Self::lan_display_data`] for the display `id`, built again only when
     /// its compound changed: a server's holograms and menus are text displays
     /// whose text, item and transformation were parsed again every tick.
@@ -873,6 +873,23 @@ impl Game<'_> {
     /// Primed TNT, falling blocks, projectiles, tridents, firework rockets and
     /// end crystals, as guests track them.
     fn lan_projectile_states(&mut self, out: &mut States, after: u32) {
+        // Cloud particles resolve against the game (block sprite/state, item
+        // layers); do it before the host borrow below is taken.
+        let cloud_particles: Vec<(
+            u32,
+            horizon_client::particles::ParticleOptions,
+            Option<horizon_world::registry::BlockStateId>,
+        )> = self
+            .breath_clouds
+            .iter()
+            .filter(|b| b.id > after)
+            .filter_map(|b| {
+                b.potion
+                    .as_ref()
+                    .map(|p| (b.id, self.resolved_cloud_particle(p, b.at)))
+            })
+            .map(|(id, (options, state))| (id, options, state))
+            .collect();
         let Some(host) = self.lan.as_mut() else {
             return;
         };
@@ -889,7 +906,12 @@ impl Game<'_> {
         for b in self.bolts.iter().filter(|b| b.id > after) {
             add_state(out, b.id, "minecraft:lightning_bolt", b.at, 0.0, false);
         }
-        let default_tnt_state = self.pack.assets.registry.default_state("minecraft:tnt");
+        let default_tnt_state = self
+            .tnts
+            .iter()
+            .any(|t| t.id > after)
+            .then(|| self.pack.assets.registry.default_state("minecraft:tnt"))
+            .flatten();
         for t in self.tnts.iter().filter(|t| t.id > after) {
             let e = add_state(out, t.id, "minecraft:tnt", at(t.position), 0.0, t.on_ground);
             e.velocity = at(t.velocity);
@@ -1206,7 +1228,10 @@ impl Game<'_> {
             // through `network_particle` would drop it and leave the client
             // on the default white particle.
             let particle = match &b.potion {
-                Some(p) => hub.particle(&p.particle(), None),
+                Some(_) => cloud_particles
+                    .iter()
+                    .find(|(id, _, _)| *id == b.id)
+                    .and_then(|(_, options, state)| hub.particle(options, *state)),
                 None => breath.clone(),
             };
             let e = add_state(out, b.id, "minecraft:area_effect_cloud", b.at, 0.0, false);
@@ -1918,6 +1943,8 @@ mod interaction_meta_tests {
             custom_name: None,
             custom_name_visible: false,
             mount: None,
+            vehicle_order: 0,
+            boarding_cooldown: 0,
             attachment_lifetime: Default::default(),
             base: Default::default(),
         };

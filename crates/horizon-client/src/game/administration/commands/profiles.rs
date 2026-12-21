@@ -34,12 +34,13 @@ impl Game<'_> {
         horizon_gameplay::commands::profiles::stop(&mut ListsTarget { game: self, lists })
     }
 
-    pub(super) fn cmd_restart(&mut self) -> R<i32> {
-        let lists = self.dedicated_lists()?;
-        let reply = super::super::dedicated::request_restart(
-            super::super::dedicated::supervised(),
-            &mut lists.lock().unwrap().stop,
-        );
+    pub(super) fn cmd_restart(&mut self, ctx: &Context) -> R<i32> {
+        self.dedicated_lists()?;
+        let reason = match ctx.get("reason") {
+            Some(Arg::Str(raw)) => raw.as_str(),
+            _ => "",
+        };
+        let reply = self.schedule_restart(reason);
         self.feedback(reply);
         Ok(1)
     }
@@ -154,13 +155,32 @@ impl Game<'_> {
         }
     }
 
-    /// `CommandSourceStack.getTextName`: the console's is "Server", an RCON client's "Rcon"
-    /// (`DedicatedServer.runCommand`'s `RconConsoleSource`).
+    /// `CommandSourceStack.getTextName`: the names provider's text name. An
+    /// entity source's is the entity's plain text name (`execute as` swaps
+    /// the provider, `withEntity`); a constant source's is its own name:
+    /// "Server" for the server's stack, "Rcon" for an RCON client's, and a
+    /// command block's `getName()` ("@" or its custom name) for a block's.
+    /// A command minecart's stack is the entity one (`MinecartCommandBase`
+    /// passes the cart itself), so it names the cart as an entity does.
     fn source_text_name(&self) -> String {
-        if self.console_broadcast.is_some() {
-            self.server_name().plain()
-        } else {
-            self.acting_player_name().to_owned()
+        match self.command_source {
+            Some(source) => match source.entity {
+                Some(entity) => self.target_plain_name(entity),
+                None => self
+                    .source_block_name(&source)
+                    .or_else(|| {
+                        source.cart.and_then(|id| {
+                            self.carts
+                                .iter()
+                                .find(|cart| cart.id == id)
+                                .map(|cart| cart.command.name())
+                        })
+                    })
+                    .map(|name| name.plain())
+                    .unwrap_or_else(|| self.server_name().plain()),
+            },
+            None if self.console_broadcast.is_some() => self.server_name().plain(),
+            None => self.acting_player_name().to_owned(),
         }
     }
 

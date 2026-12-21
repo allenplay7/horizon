@@ -121,9 +121,10 @@ impl Drop for NearbyIter<'_> {
 }
 
 /// What `push_entities` pushes: who, where, whether it rides a vehicle (`Entity.isPassenger`),
-/// whether it shares the pusher's root vehicle (`isPassengerOfSameVehicle`), and whether it is
-/// itself a vehicle.
-pub(super) type PushTarget = (Who, Vec3, bool, bool, bool);
+/// whether it shares the pusher's root vehicle (`isPassengerOfSameVehicle`), whether it is
+/// itself a vehicle, and whether it is sleeping (the snapshot's flag; the player's is re-read
+/// in the loop).
+pub(super) type PushTarget = (Who, Vec3, bool, bool, bool, bool);
 thread_local! {
     static PUSH_TARGETS: std::cell::RefCell<Vec<PushTarget>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -340,6 +341,8 @@ impl<'b> RaycastBlockCache<'b> {
         }
     }
 }
+
+mod nearby;
 
 impl MobWorld<'_> {
     /// `Level.getEntity(uuid)`: the entity a UUID a mob stored names, while it
@@ -769,13 +772,23 @@ impl MobWorld<'_> {
     /// Level.getLightLevelDependentMagicValue: the dimension's brightness curve
     /// at the raw (sky darkened) light level.
     pub fn brightness(&self, x: i32, y: i32, z: i32) -> f32 {
-        let light = self.world.light(x, y, z);
+        self.brightness_of(self.world.light(x, y, z))
+    }
+    fn brightness_of(&self, light: u8) -> f32 {
         let sky = i32::from(light >> 4) - self.sky_darken();
         let level = sky.max(i32::from(light & 15)).clamp(0, 15) as u8;
         // `LevelReader.getLightLevelDependentMagicValue`: the curved level
         // lerped with the dimension's ambient light (0 overworld, 0.1 nether,
         // 0.25 end).
         crate::screen_effects::lightmap_brightness(self.dimension_type.ambient_light, level)
+    }
+    /// [`Self::brightness`] and [`Self::can_see_sky`] at one position from a
+    /// single light read: the same pair the two calls return, for callers
+    /// (the sun-burn tick) that need both every tick.
+    pub fn brightness_and_can_see_sky(&self, x: i32, y: i32, z: i32) -> (f32, bool) {
+        let light = self.world.light(x, y, z);
+        let sees_sky = self.dimension_type.height.has_skylight && light >> 4 == 15;
+        (self.brightness_of(light), sees_sky)
     }
     pub fn sky_darken(&self) -> i32 {
         if self.daylight { 0 } else { 11 }
@@ -871,6 +884,19 @@ impl MobWorld<'_> {
         };
         own.or_else(|| self.foreign?.seen(id))
     }
+    fn visit_nearby_indices(&self, area: Aabb, mut visit: impl FnMut(u32) -> bool) -> bool {
+        let mut buf = take_near_buf();
+        let indexed = self
+            .others_grid
+            .is_some_and(|grid| grid.candidates(area, &mut buf));
+        let found = if indexed {
+            buf.iter().copied().any(&mut visit)
+        } else {
+            (0..self.others.len() as u32).any(&mut visit)
+        };
+        give_near_buf(buf);
+        found
+    }
     /// [`Self::nearby`] for a `pred` that only accepts the mobs of `species`: the same mobs in the
     /// same order, read from the species' slots when the loop keeps them and they are few,
     /// instead of every entry the grid finds near `from`.
@@ -934,7 +960,9 @@ impl MobWorld<'_> {
             }
             give_near_buf(slots);
         }
-        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if v.len() > 1 {
+            v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
         NearbyIter {
             others: self.others,
             entries: v,
@@ -992,7 +1020,9 @@ impl MobWorld<'_> {
             }
         }
         give_near_buf(buf);
-        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if v.len() > 1 {
+            v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
         NearbyIter {
             others: self.others,
             entries: v,
@@ -1016,23 +1046,21 @@ pub enum VisualShape<'a> {
 }
 
 /// The visual shape of `state`, by the block class that overrides
-/// `getVisualShape`.
+/// `getVisualShape`: the class chain is most specific first, so the first
+/// overriding class in it decides, as in vanilla dispatch. Selecting by
+/// class (not registry name) keeps template-expanded blocks on their
+/// template's behaviour under their new name.
 pub fn visual_shape(facts: &BlockFacts, state: BlockStateId) -> VisualShape<'_> {
     let f = facts.get(state);
-    let name = f.name.trim_start_matches("minecraft:");
-    if name.ends_with("glass")
-        || name.ends_with("glass_pane")
-        || name.ends_with("_bars")
-        || name.ends_with("copper_grate")
-        || name == "powder_snow"
-    {
-        return VisualShape::Empty;
-    }
-    if matches!(name, "mud" | "soul_sand") {
-        return VisualShape::Block;
-    }
-    if name == "snow" || name.ends_with("_fence") {
-        return VisualShape::Outline(&f.outline);
+    for class in f.classes.iter() {
+        match &**class {
+            "TransparentBlock" | "IronBarsBlock" | "PowderSnowBlock" => {
+                return VisualShape::Empty;
+            }
+            "SoulSandBlock" | "MudBlock" => return VisualShape::Block,
+            "FenceBlock" | "SnowLayerBlock" => return VisualShape::Outline(&f.outline),
+            _ => {}
+        }
     }
     VisualShape::Collision
 }
@@ -1250,6 +1278,10 @@ fn run_test_world(
         teams: Default::default(),
         professions: crate::mobs::villager::profession_table(),
         loop_context: crate::test_resources::server_loop_context(),
+        behaviours: None,
+        block_registries: None,
+        enabled_features: None,
+        api_level: None,
         world: &world,
         registry,
         facts,
@@ -1326,6 +1358,7 @@ pub(crate) fn test_player(position: Vec3) -> super::PlayerView {
         alive: true,
         health: 20.0,
         invulnerable: false,
+        entity_invulnerable: false,
         creative: false,
         sneaking: false,
         swimming: false,
@@ -1350,6 +1383,7 @@ pub(crate) fn test_player(position: Vec3) -> super::PlayerView {
         sprinting: false,
         riding: false,
         hero: false,
+        knockback_resistance: 0.0,
         effects: Vec::new(),
         uuid: [0; 4],
         allies: Default::default(),

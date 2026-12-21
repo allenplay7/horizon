@@ -247,6 +247,7 @@ pub fn put_status(w: &mut W, status: &StatusFlags) {
         dolphins_grace,
         weaving,
         infested,
+        freezing,
         water_breathing,
         breath_of_the_nautilus,
         protection,
@@ -260,6 +261,7 @@ pub fn put_status(w: &mut W, status: &StatusFlags) {
         dolphins_grace,
         weaving,
         infested,
+        freezing,
         water_breathing,
         breath_of_the_nautilus,
     ] {
@@ -276,7 +278,7 @@ pub fn get_status(r: &mut R) -> Result<StatusFlags> {
     let jump_boost = r.opt(R::i32)?;
     let levitation = r.opt(R::i32)?;
     let resistance = r.opt(R::i32)?;
-    let mut flags = [false; 7];
+    let mut flags = [false; 8];
     for f in &mut flags {
         *f = r.bool()?;
     }
@@ -286,6 +288,7 @@ pub fn get_status(r: &mut R) -> Result<StatusFlags> {
         dolphins_grace,
         weaving,
         infested,
+        freezing,
         water_breathing,
         breath_of_the_nautilus,
     ] = flags;
@@ -302,6 +305,7 @@ pub fn get_status(r: &mut R) -> Result<StatusFlags> {
         dolphins_grace,
         weaving,
         infested,
+        freezing,
         water_breathing,
         breath_of_the_nautilus,
         protection,
@@ -393,6 +397,7 @@ pub fn put_body(w: &mut W, body: &PlayerMotion) {
         shift_key_down,
         local_crouching,
         pose,
+        held_pose: _,
         dimensions,
         size_answer: _,
         scale,
@@ -410,6 +415,7 @@ pub fn put_body(w: &mut W, body: &PlayerMotion) {
         teleported,
         teleported_delta,
         events: _,
+        shoulder_removal_pending: _,
         attributes,
         impulse,
         spawn_extra_particles_on_fall,

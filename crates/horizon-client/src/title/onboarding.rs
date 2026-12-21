@@ -300,12 +300,7 @@ impl Title {
             return;
         };
         let alpha = screen.alpha.get();
-        if alpha < 1.0 {
-            for vertex in &mut batch.vertices[from..] {
-                let a = (f32::from((vertex.color >> 24) as u8) * alpha).round() as u32;
-                vertex.color = vertex.color & 0x00FF_FFFF | a << 24;
-            }
-        }
+        super::fade_vertices_since(batch, from, alpha);
         super::draw_logo(atlas, batch, w);
     }
 }

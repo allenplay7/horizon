@@ -980,6 +980,7 @@ mod tests {
                 .iter()
                 .map(|&(name, _, full)| state_facts(name, full))
                 .collect(),
+            contacts: Default::default(),
             air: BlockStateId(0),
             woods: Default::default(),
             sign_texts: Default::default(),
@@ -1118,6 +1119,10 @@ mod tests {
             teams: Default::default(),
             professions: crate::mobs::villager::profession_table(),
             loop_context: crate::test_resources::server_loop_context(),
+            behaviours: None,
+            block_registries: None,
+            enabled_features: None,
+            api_level: None,
             world: &world,
             registry: &registry,
             facts: &facts,

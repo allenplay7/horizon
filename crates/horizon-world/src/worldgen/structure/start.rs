@@ -31,6 +31,7 @@ use {
             lay_out_children, place_start,
         },
         legacy::{LegacyPiece, PieceContext},
+        mod_candidates::{Candidate, LevelSelectors, StructureCell},
         mod_types::{ModStructureType, ModStructureTypes},
     },
     horizon_core::bounding_box::BoundingBox,
@@ -361,6 +362,13 @@ fn jigsaw_in_range(
         && horizontal <= 128 - edge_needed
 }
 
+/// Alternate seed for random-spread cells. A cell can straddle the boundary:
+/// each candidate must be checked at its own position, including in exclusions.
+pub trait SpreadSeed: Send + Sync + std::fmt::Debug {
+    fn alternate(&self, world_seed: i64) -> i64;
+    fn applies(&self, chunk: ChunkPos) -> bool;
+}
+
 /// All structures and structure sets of a resource bundle, in registry
 /// (identifier) order.
 #[derive(Debug)]
@@ -373,6 +381,8 @@ pub struct StructureRegistry {
     /// with no noise spawn target) is chunk 0 0, until the generator gives
     /// its structure state the origin it has.
     origin: ChunkPos,
+    pub(in crate::worldgen) spread_seed: std::sync::OnceLock<Arc<dyn SpreadSeed>>,
+    candidate_selectors: Option<Box<LevelSelectors>>,
 }
 impl StructureRegistry {
     pub fn new(
@@ -597,7 +607,17 @@ impl StructureRegistry {
             sets: out,
             pools: Pools::new(pools),
             origin: ChunkPos::new(0, 0),
+            spread_seed: Default::default(),
+            candidate_selectors: None,
         })
+    }
+    pub(in crate::worldgen) fn bind_candidate_selectors(
+        &mut self,
+        level: &str,
+        generator: &Value,
+    ) -> Result<(), DecodeError> {
+        self.candidate_selectors = LevelSelectors::bind(level, generator, &self.sets)?;
+        Ok(())
     }
     /// `ChunkGenerator.getOrigin`: the dimension origin chunk.
     pub fn dimension_origin(&self) -> ChunkPos {
@@ -680,10 +700,15 @@ impl StructureRegistry {
             _ => &NONE,
         }
     }
-    /// RandomSpreadStructurePlacement.getPotentialStructureChunk et al.
-    /// RandomSpreadStructurePlacement.getPotentialStructureChunk for the
-    /// sector holding chunk (`x`, `z`); `None` for other placements.
-    pub fn potential_chunk(set: &StructureSet, seed: i64, x: i32, z: i32) -> Option<ChunkPos> {
+    /// `RandomSpreadStructurePlacement.getPotentialStructureChunk`: the candidate for the
+    /// cell containing (`x`, `z`), before any frequency, exclusion or other start checks.
+    pub fn potential_chunk(
+        &self,
+        set: &StructureSet,
+        seed: i64,
+        x: i32,
+        z: i32,
+    ) -> Option<ChunkPos> {
         let Placement::RandomSpread {
             spacing,
             separation,
@@ -693,9 +718,35 @@ impl StructureRegistry {
             return None;
         };
         let (gx, gz) = (x.div_euclid(spacing), z.div_euclid(spacing));
+        let limit = spacing - separation;
+        if let Some(level) = &self.candidate_selectors
+            && let Some(select) = level.sets.get(&set.name)
+        {
+            match select(&StructureCell {
+                level: &level.level,
+                generator: &level.generator,
+                structure_set: &set.name,
+                seed,
+                cell: [gx, gz],
+                spacing,
+                separation,
+                triangular,
+                salt: set.salt,
+            }) {
+                Candidate::Chunk(chunk)
+                    if chunk.x.div_euclid(spacing) == gx
+                        && chunk.z.div_euclid(spacing) == gz
+                        && chunk.x.rem_euclid(spacing) < limit
+                        && chunk.z.rem_euclid(spacing) < limit =>
+                {
+                    return Some(chunk);
+                }
+                Candidate::Skip => return None,
+                Candidate::Vanilla | Candidate::Chunk(_) => {}
+            }
+        }
         let mut random = WorldgenRandom::new(LegacyRandom::new(0));
         random.set_large_feature_with_salt(seed, gx, gz, set.salt);
-        let limit = spacing - separation;
         let spread = |r: &mut WorldgenRandom<LegacyRandom>| {
             if triangular {
                 (r.next_int_bound(limit).unwrap_or(0) + r.next_int_bound(limit).unwrap_or(0)) / 2
@@ -710,6 +761,42 @@ impl StructureRegistry {
             gz.wrapping_mul(spacing).wrapping_add(sz),
         ))
     }
+    pub(in crate::worldgen) fn placement_seed(
+        &self,
+        set: &StructureSet,
+        world_seed: i64,
+        chunk: ChunkPos,
+    ) -> i64 {
+        if set.spacing().is_some()
+            && let Some(selector) = self.spread_seed.get()
+            && selector.applies(chunk)
+        {
+            return selector.alternate(world_seed);
+        }
+        world_seed
+    }
+
+    pub(in crate::worldgen) fn spread_candidates(
+        &self,
+        set: &StructureSet,
+        seed: i64,
+        x: i32,
+        z: i32,
+    ) -> impl Iterator<Item = (ChunkPos, i64)> {
+        let alternate = self
+            .spread_seed
+            .get()
+            .map(|s| s.alternate(seed))
+            .filter(|&other| other != seed);
+        std::iter::once(seed)
+            .chain(alternate)
+            .filter_map(move |candidate_seed| {
+                let chunk = self.potential_chunk(set, candidate_seed, x, z)?;
+                (self.placement_seed(set, seed, chunk) == candidate_seed)
+                    .then_some((chunk, candidate_seed))
+            })
+    }
+
     pub fn is_structure_chunk(
         &self,
         set: &StructureSet,
@@ -739,40 +826,23 @@ impl StructureRegistry {
         }
         let placed = match set.placement {
             Placement::DimensionOrigin => unreachable!("handled above"),
-            Placement::RandomSpread {
-                spacing,
-                separation,
-                triangular,
-            } => {
-                let (gx, gz) = (x.div_euclid(spacing), z.div_euclid(spacing));
-                let mut random = WorldgenRandom::new(LegacyRandom::new(0));
-                random.set_large_feature_with_salt(seed, gx, gz, set.salt);
-                let limit = spacing - separation;
-                let spread = |r: &mut WorldgenRandom<LegacyRandom>| {
-                    if triangular {
-                        (r.next_int_bound(limit).unwrap_or(0)
-                            + r.next_int_bound(limit).unwrap_or(0))
-                            / 2
-                    } else {
-                        r.next_int_bound(limit).unwrap_or(0)
-                    }
-                };
-                let sx = spread(&mut random);
-                let sz = spread(&mut random);
-                gx.wrapping_mul(spacing).wrapping_add(sx) == x
-                    && gz.wrapping_mul(spacing).wrapping_add(sz) == z
+            // `RandomSpreadStructurePlacement.isPlacementChunk` uses the
+            // same cell candidate as locate, including for recursive exclusions.
+            Placement::RandomSpread { .. } => {
+                let chunk = ChunkPos::new(x, z);
+                let effective = self.placement_seed(set, seed, chunk);
+                self.potential_chunk(set, effective, x, z) == Some(chunk)
             }
             Placement::ConcentricRings { .. } => rings
                 .get(&set.name)
                 .is_some_and(|r| r.contains(&ChunkPos::new(x, z))),
             Placement::Unsupported => false,
         };
-        if !placed {
-            return false;
-        }
-        self.structure_chunk_after_placed(set, seed, x, z, rings, zones)
+        placed && self.candidate_allows_start(set, seed, x, z, rings, zones)
     }
-    fn structure_chunk_after_placed(
+    /// The checks after a candidate is known. Locate has already resolved the cell
+    /// and need not resolve it a second time just to test these restrictions.
+    pub(in crate::worldgen) fn candidate_allows_start(
         &self,
         set: &StructureSet,
         seed: i64,
@@ -799,7 +869,16 @@ impl StructureRegistry {
         {
             return false;
         }
-        if set.frequency < 1. && !reduce(set.reduction, seed, set.salt, x, z, set.frequency) {
+        if set.frequency < 1.
+            && !reduce(
+                set.reduction,
+                self.placement_seed(set, seed, ChunkPos::new(x, z)),
+                set.salt,
+                x,
+                z,
+                set.frequency,
+            )
+        {
             return false;
         }
         match set.exclusion.as_ref().filter(|_| zones) {
@@ -843,7 +922,7 @@ impl StructureRegistry {
         // When `other` evaluates its own exclusion rules, candidate order is
         // observable (a recursive branch can appear after a match that ends
         // the scan in `(x, z)` order). Preserve strict ascending `(x, z)`
-        // evaluation order whenever `structure_chunk_after_placed` can recurse.
+        // evaluation order whenever `candidate_allows_start` can recurse.
         let can_recurse = zones && (other.exclusion.is_some() || other.avoid.is_some());
         match other.placement {
             Placement::DimensionOrigin => {
@@ -852,19 +931,10 @@ impl StructureRegistry {
             Placement::RandomSpread {
                 spacing,
                 separation,
-                triangular,
+                ..
             } if spacing > 0 && (0..spacing).contains(&separation) => {
-                // Each `spacing x spacing` sector produces at most one candidate chunk.
+                // Each `spacing x spacing` sector produces at most one candidate per seed.
                 let limit = spacing - separation;
-                let spread = |r: &mut WorldgenRandom<LegacyRandom>| {
-                    if triangular {
-                        (r.next_int_bound(limit).unwrap_or(0)
-                            + r.next_int_bound(limit).unwrap_or(0))
-                            / 2
-                    } else {
-                        r.next_int_bound(limit).unwrap_or(0)
-                    }
-                };
                 let min_gx = min_x.div_euclid(spacing);
                 let max_gx = max_x.div_euclid(spacing);
                 let min_gz = min_z.div_euclid(spacing);
@@ -873,35 +943,45 @@ impl StructureRegistry {
                 // increasing (`0 <= sx < spacing`). Within one `gx` sector, `sx`
                 // varies with `gz` when `limit > 1`, so sort that column's
                 // in-range candidates by `(x, z)` before recursing.
-                let sort_column = can_recurse && limit > 1 && min_gz < max_gz;
+                let sort_column = can_recurse
+                    && limit > 1
+                    && (min_gz < max_gz || self.spread_seed.get().is_some());
                 let mut column = Vec::new();
                 for gx in min_gx..=max_gx {
                     if sort_column {
                         column.clear();
                     }
                     for gz in min_gz..=max_gz {
-                        let mut random = WorldgenRandom::new(LegacyRandom::new(0));
-                        random.set_large_feature_with_salt(seed, gx, gz, other.salt);
-                        let sx = spread(&mut random);
-                        let sz = spread(&mut random);
-                        let px = i64::from(gx) * i64::from(spacing) + i64::from(sx);
-                        let pz = i64::from(gz) * i64::from(spacing) + i64::from(sz);
-                        if (i64::from(min_x)..=i64::from(max_x)).contains(&px)
-                            && (i64::from(min_z)..=i64::from(max_z)).contains(&pz)
+                        // A chunk inside this cell, so a mod's candidate selector
+                        // answers here as it does for locate and placement.
+                        let cx = if gx == min_gx {
+                            min_x
+                        } else {
+                            gx.wrapping_mul(spacing)
+                        };
+                        let cz = if gz == min_gz {
+                            min_z
+                        } else {
+                            gz.wrapping_mul(spacing)
+                        };
+                        for (ChunkPos { x: px, z: pz }, _) in
+                            self.spread_candidates(other, seed, cx, cz)
                         {
-                            if sort_column {
-                                column.push((px as i32, pz as i32));
-                            } else if self.structure_chunk_after_placed(
-                                other, seed, px as i32, pz as i32, rings, zones,
-                            ) {
-                                return true;
+                            if (min_x..=max_x).contains(&px) && (min_z..=max_z).contains(&pz) {
+                                if sort_column {
+                                    column.push((px, pz));
+                                } else if self
+                                    .candidate_allows_start(other, seed, px, pz, rings, zones)
+                                {
+                                    return true;
+                                }
                             }
                         }
                     }
                     if sort_column {
                         column.sort_unstable();
                         if column.iter().any(|&(px, pz)| {
-                            self.structure_chunk_after_placed(other, seed, px, pz, rings, zones)
+                            self.candidate_allows_start(other, seed, px, pz, rings, zones)
                         }) {
                             return true;
                         }
@@ -921,14 +1001,13 @@ impl StructureRegistry {
                     candidates.sort_unstable();
                     candidates.dedup();
                     candidates.into_iter().any(|(px, pz)| {
-                        self.structure_chunk_after_placed(other, seed, px, pz, rings, zones)
+                        self.candidate_allows_start(other, seed, px, pz, rings, zones)
                     })
                 } else {
                     list.iter().any(|c| {
                         (min_x..=max_x).contains(&c.x)
                             && (min_z..=max_z).contains(&c.z)
-                            && self
-                                .structure_chunk_after_placed(other, seed, c.x, c.z, rings, zones)
+                            && self.candidate_allows_start(other, seed, c.x, c.z, rings, zones)
                     })
                 }
             }),
@@ -1085,7 +1164,6 @@ impl StructureStart {
             .map(|p| p.save().map(Tag::Compound))
             .collect();
         Some(Tag::compound([
-            ("id", Tag::String(self.name.as_str().into())),
             ("ChunkX", Tag::Int(self.chunk.x)),
             ("ChunkZ", Tag::Int(self.chunk.z)),
             ("references", Tag::Int(self.references)),
@@ -1239,7 +1317,7 @@ pub(crate) fn create_starts_with_saved(
     mut saved: Vec<StructureStart>,
     new_start: impl Fn(StructureStart) -> Option<StructureStart>,
 ) -> Vec<StructureStart> {
-    let seed = context.seed();
+    let world_seed = context.seed();
     let mut starts = Vec::new();
     for &set_index in possible_sets {
         let set = &registry.sets[set_index];
@@ -1253,7 +1331,7 @@ pub(crate) fn create_starts_with_saved(
         if starts.len() != before {
             continue;
         }
-        if !registry.is_structure_chunk(set, seed, chunk.x, chunk.z, rings) {
+        if !registry.is_structure_chunk(set, world_seed, chunk.x, chunk.z, rings) {
             continue;
         }
         // Part of the set's placement in YUNG's mods; checked here, where the
@@ -1266,6 +1344,7 @@ pub(crate) fn create_starts_with_saved(
         {
             continue;
         }
+        let seed = registry.placement_seed(set, world_seed, chunk);
         if set.structures.len() == 1 {
             if let Some(start) = try_generate(
                 registry,
@@ -1274,7 +1353,7 @@ pub(crate) fn create_starts_with_saved(
                 context,
                 set.structures[0].0,
                 chunk,
-                false,
+                Some(seed),
             ) {
                 starts.extend(new_start(start));
             }
@@ -1289,7 +1368,13 @@ pub(crate) fn create_starts_with_saved(
             };
             let selected = options[index];
             if let Some(start) = try_generate(
-                registry, resources, bindings, context, selected.0, chunk, false,
+                registry,
+                resources,
+                bindings,
+                context,
+                selected.0,
+                chunk,
+                Some(seed),
             ) {
                 starts.extend(new_start(start));
                 break;
@@ -1357,7 +1442,7 @@ fn pick_structure(options: &[(usize, i32)], random: &mut impl RandomSource) -> O
 /// `Structure.generate` of one structure for one chunk: what the chunk's
 /// structure set would build there, or, for `/place structure`, the start this
 /// structure builds in any chunk (the set's placement is not consulted, and
-/// `any_biome` is vanilla's `biome -> true` predicate there).
+/// a missing placement seed means vanilla's `biome -> true` predicate there).
 pub(crate) fn try_generate(
     registry: &StructureRegistry,
     resources: &StructureResources,
@@ -1365,10 +1450,17 @@ pub(crate) fn try_generate(
     context: &mut impl StartContext,
     structure: usize,
     chunk: ChunkPos,
-    any_biome: bool,
+    placement_seed: Option<i64>,
 ) -> Option<StructureStart> {
     match generate(
-        registry, resources, bindings, context, structure, chunk, any_biome, false,
+        registry,
+        resources,
+        bindings,
+        context,
+        structure,
+        chunk,
+        placement_seed,
+        false,
     )? {
         Generated::Start(start) => Some(start),
         Generated::Stub => None,
@@ -1386,9 +1478,17 @@ pub(crate) fn may_start(
     context: &mut impl StartContext,
     structure: usize,
     chunk: ChunkPos,
+    seed: i64,
 ) -> bool {
     generate(
-        registry, resources, bindings, context, structure, chunk, false, true,
+        registry,
+        resources,
+        bindings,
+        context,
+        structure,
+        chunk,
+        Some(seed),
+        true,
     )
     .is_some()
 }
@@ -1405,7 +1505,7 @@ fn generate(
     context: &mut impl StartContext,
     structure: usize,
     chunk: ChunkPos,
-    any_biome: bool,
+    placement_seed: Option<i64>,
     stub_only: bool,
 ) -> Option<Generated> {
     let def = &registry.structures[structure];
@@ -1414,8 +1514,9 @@ fn generate(
     if stub_only && !vanilla_jigsaw {
         return Some(Generated::Stub);
     }
+    let any_biome = placement_seed.is_none();
     context.set_valid_biomes((!any_biome).then_some(&def.biomes));
-    let seed = context.seed();
+    let seed = placement_seed.unwrap_or_else(|| context.seed());
     let mut random = WorldgenRandom::new(LegacyRandom::new(0));
     random.set_large_feature_seed(seed, chunk.x, chunk.z);
     let (position, pieces) = match &def.kind {
@@ -2206,6 +2307,34 @@ mod tests {
     }
 
     #[test]
+    fn selecting_a_candidate_does_not_bypass_frequency_or_distance() {
+        let chosen = ChunkPos::new(1, 2);
+        for limits in [
+            json!({"frequency": 0.0}),
+            json!({"horizon:min_distance_from_world_origin": 80}),
+        ] {
+            let mut placement =
+                json!({"type": "minecraft:random_spread", "spacing": 12, "separation": 2});
+            placement
+                .as_object_mut()
+                .unwrap()
+                .extend(limits.as_object().unwrap().clone());
+            let mut registry = try_registry(placement).unwrap();
+            registry.candidate_selectors = Some(Box::new(LevelSelectors {
+                level: "t:level".into(),
+                generator: "minecraft:noise".into(),
+                sets: BTreeMap::from([(
+                    "t:set".into(),
+                    Arc::new(move |_: &StructureCell<'_>| Candidate::Chunk(chosen)) as _,
+                )]),
+            }));
+            let set = &registry.sets[0];
+            assert_eq!(registry.potential_chunk(set, 42, 0, 0), Some(chosen));
+            assert!(!registry.is_structure_chunk(set, 42, chosen.x, chosen.z, &Rings::new()));
+        }
+    }
+
+    #[test]
     fn dimension_origin_places_the_generators_origin_chunk_alone() {
         let mut r = registry(
             &[("t:s", json!({"type": "minecraft:igloo", "biomes": []}))],
@@ -2265,6 +2394,53 @@ mod tests {
         assert!(r.is_structure_chunk(&r.sets[set(&r, "t:other")], 0, 2, 2, &Rings::new()));
         assert!(r.is_structure_chunk(&r.sets[set(&r, "t:origin")], 0, 2, 2, &Rings::new()));
         assert!(!r.is_structure_chunk(&r.sets[set(&r, "t:origin")], 0, 3, 2, &Rings::new()));
+    }
+
+    #[test]
+    fn spread_exclusions_use_each_candidates_own_seed() {
+        #[derive(Debug)]
+        struct Boundary;
+        impl SpreadSeed for Boundary {
+            fn alternate(&self, _: i64) -> i64 {
+                123456789
+            }
+            fn applies(&self, chunk: ChunkPos) -> bool {
+                chunk.x.abs() > 10 || chunk.z.abs() > 10
+            }
+        }
+        let r = registry(
+            &[("t:s", json!({"type": "minecraft:igloo", "biomes": []}))],
+            &[
+                (
+                    "t:source",
+                    json!({"structures": [{"structure": "t:s", "weight": 1}],
+                    "placement": {"type": "minecraft:random_spread", "spacing": 8,
+                        "separation": 0, "salt": 4,
+                        "exclusion_zone": {"other_set": "t:target", "chunk_count": 2}}}),
+                ),
+                (
+                    "t:target",
+                    json!({"structures": [{"structure": "t:s", "weight": 1}],
+                    "placement": {"type": "minecraft:random_spread", "spacing": 8,
+                        "separation": 0, "salt": 0}}),
+                ),
+            ],
+        );
+        r.spread_seed.set(Arc::new(Boundary)).unwrap();
+        let rings = Rings::new();
+        let source = &r.sets[0];
+        let target = &r.sets[1];
+        // The target cell has two valid candidates. Only the original one
+        // at (9,7) falls within two chunks of the alternate source at (11,5).
+        assert!(r.is_structure_chunk(target, 0, 9, 7, &rings));
+        assert!(r.is_structure_chunk(target, 0, 11, 0, &rings));
+        assert!(!r.is_structure_chunk(source, 0, 11, 5, &rings));
+        let located: Vec<_> = r
+            .spread_candidates(source, 0, 8, 0)
+            .filter(|(p, _)| r.candidate_allows_start(source, 0, p.x, p.z, &rings, true))
+            .map(|(p, _)| p)
+            .collect();
+        assert!(!located.contains(&ChunkPos::new(11, 5)));
     }
 
     #[test]
@@ -2706,31 +2882,31 @@ mod tests {
         let set = |name: &str| r.sets.iter().find(|s| s.name == name).unwrap();
         // Pin the grid-sector candidates that invert `(gx, gz)` vs `(x, z)` order.
         assert_eq!(
-            StructureRegistry::potential_chunk(set("t:spread_a"), 0, 0, 0),
+            r.potential_chunk(set("t:spread_a"), 0, 0, 0),
             Some(ChunkPos::new(8, 11))
         );
         assert_eq!(
-            StructureRegistry::potential_chunk(set("t:spread_a"), 0, 0, 16),
+            r.potential_chunk(set("t:spread_a"), 0, 0, 16),
             Some(ChunkPos::new(5, 22))
         );
         assert_eq!(
-            StructureRegistry::potential_chunk(set("t:spread_b"), 0, 0, 0),
+            r.potential_chunk(set("t:spread_b"), 0, 0, 0),
             Some(ChunkPos::new(10, 11))
         );
         assert_eq!(
-            StructureRegistry::potential_chunk(set("t:neg_a"), 0, -16, -16),
+            r.potential_chunk(set("t:neg_a"), 0, -16, -16),
             Some(ChunkPos::new(-6, -6))
         );
         assert_eq!(
-            StructureRegistry::potential_chunk(set("t:neg_a"), 0, -16, 0),
+            r.potential_chunk(set("t:neg_a"), 0, -16, 0),
             Some(ChunkPos::new(-11, 4))
         );
         assert_eq!(
-            StructureRegistry::potential_chunk(set("t:tri_a"), 0, 0, 0),
+            r.potential_chunk(set("t:tri_a"), 0, 0, 0),
             Some(ChunkPos::new(8, 8))
         );
         assert_eq!(
-            StructureRegistry::potential_chunk(set("t:tri_a"), 0, 0, 16),
+            r.potential_chunk(set("t:tri_a"), 0, 0, 16),
             Some(ChunkPos::new(5, 16))
         );
 

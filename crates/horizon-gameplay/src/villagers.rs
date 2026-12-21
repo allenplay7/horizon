@@ -8,7 +8,10 @@ use horizon_client::{
     items::{ItemStack, Items},
     mobs::{Mob, Species, Who, villager, villager_brain, villager_types::VillagerType},
 };
-use horizon_core::{geometry::Vec3, position::BlockPos};
+use horizon_core::{
+    geometry::{Aabb, Vec3},
+    position::BlockPos,
+};
 
 fn block_of(p: Vec3) -> [i32; 3] {
     [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]
@@ -176,11 +179,36 @@ pub fn try_spawn_iron_golem<L: VillagerLevel + ?Sized>(l: &mut L, start: [i32; 3
     };
     let id = l.parts().next_entity + 1;
     let mut random = l.parts().world.random.clone();
-    let golem = villager::summon_golem(&l.mob_world(), start, &mut random, |random, at, yaw| {
-        let mut m = Mob::new(id, kind.clone(), at, yaw);
-        villager::finalize_summoned_golem(&mut m, random);
-        m
-    });
+    // `LevelReader.isUnobstructed`'s population, gathered once for the search
+    // (attempts span start ±8 across and start -6..=+6 up; the area here is a
+    // superset) instead of per attempt.
+    let area = Aabb::new(
+        Vec3::new(
+            f64::from(start[0] - 9),
+            f64::from(start[1] - 7),
+            f64::from(start[2] - 9),
+        ),
+        Vec3::new(
+            f64::from(start[0] + 10),
+            f64::from(start[1] + 10),
+            f64::from(start[2] + 10),
+        ),
+    );
+    let mut blockers = l.building_blocker_boxes();
+    blockers.retain(|b| b.intersects(area));
+    let golem = villager::summon_golem(
+        &l.mob_world(),
+        start,
+        &blockers,
+        kind.width as f32,
+        kind.height as f32,
+        &mut random,
+        |random, at, yaw| {
+            let mut m = Mob::new(id, kind.clone(), at, yaw);
+            villager::finalize_summoned_golem(&mut m, random);
+            m
+        },
+    );
     l.parts().world.random = random;
     let Some(golem) = golem else {
         return false;
@@ -243,7 +271,9 @@ pub fn villager_birth<L: VillagerLevel + ?Sized>(
 
 /// `NearestItemSensor.doTick` for the villagers whose sensor is due: the
 /// nearest dropped item within 32 blocks that `Villager.wantsToPickUp`
-/// accepts and the villager sees, or none.
+/// accepts and the villager sees, or none. The sensor stores the memory
+/// for every villager, as vanilla does; `GoToWantedItem.create` then gates
+/// targeting on `canPickUpLoot()`.
 pub fn villager_item_sense<L: VillagerLevel + ?Sized>(l: &mut L) {
     if l.dropped().is_empty() {
         let p = l.parts();
@@ -311,9 +341,14 @@ pub fn villager_item_sense<L: VillagerLevel + ?Sized>(l: &mut L) {
                 continue;
             }
             let item = &e.stack.item;
-            let wants = villager::food_points(l.items(), item) > 0
-                || picks_up.as_ref().is_some_and(|t| t.contains(&**item))
-                || requested.iter().any(|key| key == &**item);
+            let wants = horizon_client::gameplay_knobs::villager_wants_item(
+                m,
+                l.items(),
+                item,
+                villager::food_points(l.items(), item) > 0
+                    || picks_up.as_ref().is_some_and(|t| t.contains(&**item))
+                    || requested.iter().any(|key| key == &**item),
+            );
             let fits = villager::ext(m).is_none_or(|x| x.can_add(&e.stack, l.item_max_stack(item)));
             // ItemEntity's eye height is 0.2125.
             let at = Vec3::new(
@@ -388,9 +423,14 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
                 continue;
             }
             let item = e.stack.item.clone();
-            let wants = villager::food_points(l.items(), &item) > 0
-                || picks_up.as_ref().is_some_and(|t| t.contains(&*item))
-                || requested.iter().any(|key| key == &*item);
+            let wants = horizon_client::gameplay_knobs::villager_wants_item(
+                &l.mobs()[i],
+                l.items(),
+                &item,
+                villager::food_points(l.items(), &item) > 0
+                    || picks_up.as_ref().is_some_and(|t| t.contains(&*item))
+                    || requested.iter().any(|key| key == &*item),
+            );
             if !wants {
                 j += 1;
                 continue;
@@ -594,6 +634,7 @@ mod tests {
             armor_toughness: 0.0,
             knockback_resistance: 0.0,
             jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
             attributes: Arc::default(),
             item_stack_limits: Arc::default(),
             attribute_bounds: Default::default(),
@@ -635,8 +676,13 @@ mod tests {
             Vec3::ZERO,
             0.0,
         );
-        init_bred_child(&mut child, VillagerType::Vanilla(2), [4, 64, 8]);
-        assert_eq!(child.extra.variant, 2);
+        init_bred_child(
+            &mut child,
+            VillagerType::Custom("example:mars".into()),
+            [4, 64, 8],
+        );
+        assert_eq!(child.extra.variant, 0);
+        assert_eq!(child.extra.villager_type.as_deref(), Some("example:mars"));
         assert_eq!(child.extra.age, -24000);
         assert_eq!(child.extra.bed, Some([4, 64, 8]));
         assert!(villager::ext(&child).is_some_and(|e| e.data_finalized));

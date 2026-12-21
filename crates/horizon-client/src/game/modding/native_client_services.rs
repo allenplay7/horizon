@@ -158,7 +158,7 @@ impl Game<'_> {
         edit.suggestion = field.suggestion.clone();
         edit.message = field.message.clone();
         // Vanilla's hovered also requires the point in the active scissor.
-        let hovered = inside_clip && edit.hovered_at(self.cursor);
+        let hovered = inside_clip && edit.hovered_at(self.cursor.pixel());
         edit.draw_with_caret_hovered(batch, &self.gui.atlas, None, field.caret_shown, hovered);
         let (scroll, edges) = edit.shown_edges(&self.gui.atlas);
         TextFieldLayout::new(scroll, edges)
@@ -178,6 +178,25 @@ impl Game<'_> {
     ) {
         self.draw_item_model(batch, stack, at[0], at[1]);
         self.draw_item_decorations(batch, stack, at[0], at[1], text.map(str::to_owned));
+    }
+
+    /// Draw an item stack with custom count/decoration text (or None) at `at` in GUI units,
+    /// multiplying every emitted vertex colour by straight-alpha ARGB `argb`.
+    /// Zero alpha (`argb >> 24 == 0`) draws nothing; `0xFFFFFFFF` is neutral.
+    pub(super) fn native_gui_draw_item_tinted(
+        &self,
+        batch: &mut HudBatch,
+        stack: &EngineStack,
+        at: [f32; 2],
+        text: Option<&str>,
+        argb: u32,
+    ) {
+        if argb >> 24 == 0 {
+            return;
+        }
+        let start = batch.vertices.len();
+        self.native_gui_draw_item_with(batch, stack, at, text);
+        batch.tint_since(start, argb);
     }
 
     /// Vanilla's decoration pass without the icon or another item decoration callback.

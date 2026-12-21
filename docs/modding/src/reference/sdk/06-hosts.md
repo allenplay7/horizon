@@ -4,7 +4,7 @@ The compiled slices are built for these computers, the game's and, where listed,
 
 {{#sdk-hosts}}
 
-Intel Macs and Windows on ARM can run the launcher but have no native SDK. Apple Silicon has client slices only.
+Windows on ARM can run the launcher but has no native SDK. Apple Silicon and Intel Macs have client slices only.
 For an unsupported computer or side, the launcher reports that native mods cannot be built on that computer.
 If a supported build lacks a required slice, the diagnostic names the build and the missing archives.
 

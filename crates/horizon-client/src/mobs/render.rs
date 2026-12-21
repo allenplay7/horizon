@@ -26,6 +26,9 @@ pub type Atlas<'a> = &'a dyn Fn(&str) -> Option<[f32; 4]>;
 /// camera). It marks the `ARMOR_ENTITY_GLINT_TEXTURING` sample: entity.wgsl
 /// transforms the model UV and reads `enchanted_glint_armor`.
 pub const ARMOR_GLINT: u32 = 36;
+/// Standalone additive armour enchantment foil: draws only the scrolling armour glint where the
+/// armour texture is opaque, without drawing the hidden armour material or writing depth/outlines.
+pub const ARMOR_GLINT_ONLY: u32 = horizon_client_render::gfx::ARMOR_GLINT_ONLY_OVERLAY;
 /// `EquipmentLayerRenderer.renderLayers`'s shader glint as the overlays of the
 /// first (base) armour layer and of the trim layer: `renderShaderGlint =
 /// hasFoil && !hasTrim` on the base, and the trim layer takes the glint
@@ -224,6 +227,17 @@ pub fn native_living_model_posed(
     );
 }
 
+/// The pose `m` interpolates between this frame, beside its render state: its current and
+/// previous position and rotation, for `BlockEntityDrawContext::entity_transform`.
+pub fn entity_transform(m: &Mob) -> mod_api::EntityTransform {
+    mod_api::EntityTransform::new(
+        [m.position.x, m.position.y, m.position.z],
+        [m.previous.x, m.previous.y, m.previous.z],
+        [m.yaw, m.head_pitch],
+        Some([m.previous_yaw, m.previous_head_pitch]),
+    )
+}
+
 /// The frame of `m` at `partial` an entity renderer, layer, or `living_model_posed` listener
 /// reads, told as entity `id`: `LivingEntityRenderer.extractRenderState`'s
 /// `LivingEntityRenderState`.
@@ -264,6 +278,7 @@ pub fn entity_render_state(m: &Mob, id: u32, partial: f32) -> mod_api::EntityRen
         yaw: m.previous_yaw + super::living::wrap(m.yaw - m.previous_yaw) * partial,
         pitch: pose.x_rot,
         living: Some(living.into()),
+        item: None,
         values: Default::default(),
     }
     .into()
@@ -568,12 +583,14 @@ pub fn body<'a>(m: &'a Mob) -> (Cow<'static, str>, Cow<'a, str>) {
             baby_or(m, "cat#main", "cat_baby#main"),
             super::tame::cat_texture(m).into(),
         ),
+        // FrogRenderer.extractRenderState: the entry's `asset_id`.
         S::Frog => (
             "frog#main".into(),
-            match m.extra.variant {
-                1 => "entity/frog/frog_warm",
-                2 => "entity/frog/frog_cold",
-                _ => "entity/frog/frog_temperate",
+            match (super::finalize::variant_look(m), m.extra.variant) {
+                (Some(look), _) => look.texture(false, 0),
+                (None, 1) => "entity/frog/frog_warm",
+                (None, 2) => "entity/frog/frog_cold",
+                (None, _) => "entity/frog/frog_temperate",
             }
             .into(),
         ),
@@ -692,14 +709,21 @@ pub fn body<'a>(m: &'a Mob) -> (Cow<'static, str>, Cow<'a, str>) {
             }
             .into(),
         ),
+        // PigRenderer.submit and getTextureLocation: the entry's model type
+        // (the babies share one) and its `asset_id` or `baby_asset_id`.
         S::Pig => {
+            let look = super::finalize::variant_look(m);
+            let cold = look.map_or(m.extra.variant == 2, |l| l.model == "cold");
             let model = if baby {
                 "pig_baby#main".into()
-            } else if m.extra.variant == 2 {
+            } else if cold {
                 "cold_pig#main".into()
             } else {
                 "pig#main".into()
             };
+            if let Some(look) = look {
+                return (model, look.texture(baby, 0).into());
+            }
             let tex = match (m.extra.variant, baby) {
                 (1, true) => "entity/pig/pig_warm_baby",
                 (1, false) => "entity/pig/pig_warm",
@@ -710,8 +734,16 @@ pub fn body<'a>(m: &'a Mob) -> (Cow<'static, str>, Cow<'a, str>) {
             };
             (model, tex.into())
         }
+        // CowRenderer: the model pair of the entry's model type, its textures.
         S::Cow => {
-            let model = match (m.extra.variant, baby) {
+            let look = super::finalize::variant_look(m);
+            let climate = match look.map(|l| l.model) {
+                Some("warm") => 1,
+                Some("cold") => 2,
+                Some(_) => 0,
+                None => m.extra.variant,
+            };
+            let model = match (climate, baby) {
                 (1, false) => "warm_cow#main",
                 (1, true) => "warm_cow_baby#main",
                 (2, false) => "cold_cow#main",
@@ -719,6 +751,9 @@ pub fn body<'a>(m: &'a Mob) -> (Cow<'static, str>, Cow<'a, str>) {
                 (_, true) => "cow_baby#main",
                 _ => "cow#main",
             };
+            if let Some(look) = look {
+                return (model.into(), look.texture(baby, 0).into());
+            }
             let tex = match (m.extra.variant, baby) {
                 (1, true) => "entity/cow/cow_warm_baby",
                 (1, false) => "entity/cow/cow_warm",
@@ -737,14 +772,20 @@ pub fn body<'a>(m: &'a Mob) -> (Cow<'static, str>, Cow<'a, str>) {
                 "entity/cow/mooshroom_red"
             }),
         ),
+        // ChickenRenderer: as the pig's.
         S::Chicken => {
+            let look = super::finalize::variant_look(m);
+            let cold = look.map_or(m.extra.variant == 2, |l| l.model == "cold");
             let model = if baby {
                 "chicken_baby#main"
-            } else if m.extra.variant == 2 {
+            } else if cold {
                 "cold_chicken#main"
             } else {
                 "chicken#main"
             };
+            if let Some(look) = look {
+                return (model.into(), look.texture(baby, 0).into());
+            }
             let tex = match (m.extra.variant, baby) {
                 (1, true) => "entity/chicken/chicken_warm_baby",
                 (1, false) => "entity/chicken/chicken_warm",
@@ -770,6 +811,10 @@ pub fn body<'a>(m: &'a Mob) -> (Cow<'static, str>, Cow<'a, str>) {
         S::Drowned => (
             baby_or(m, "drowned#main", "drowned_baby#main"),
             b("entity/zombie/drowned"),
+        ),
+        S::Frostbite => (
+            baby_or(m, "frostbite#main", "frostbite_baby#main"),
+            b("entity/zombie/frostbite"),
         ),
         S::ZombieVillager => (
             baby_or(m, "zombie_villager#main", "zombie_villager_baby#main"),
@@ -996,15 +1041,13 @@ fn layers_into(m: &Mob, age: f32, worn: &WornArmor, v: &mut Vec<Layer>) {
             });
             push(v, "breeze#eyes", "entity/breeze/breeze_eyes", white, true);
         }
-        // LlamaDecorLayer: the carpet, or the trader's blanket.
+        // LlamaDecorLayer: the body stack's `llama_body` layers on an adult,
+        // else the trader's blanket.
         S::Llama | S::TraderLlama => {
-            if let Some((model, texture)) = super::llama::decor(m) {
-                // The carpet is worn in the body slot; the trader's own blanket is not.
-                if super::llama::carpet(m).is_some() && !m.is_baby() {
-                    push_body(v, model, texture, white);
-                } else {
-                    push(v, model, texture, white, false);
-                }
+            if !m.is_baby() && worn.body.is_some() {
+                body_equipment(m, worn, "llama#decor", v);
+            } else if let Some((model, texture)) = super::llama::trader_decor(m) {
+                push(v, model, texture, white, false);
             }
         }
         // HorseMarkingLayer, the saddle and the horse armour.
@@ -1073,9 +1116,7 @@ fn layers_into(m: &Mob, age: f32, worn: &WornArmor, v: &mut Vec<Layer>) {
         }
         // NautilusRenderer: the armour and saddle SimpleEquipmentLayers.
         S::Nautilus | S::ZombieNautilus if !m.is_baby() => {
-            if let Some(texture) = m.extra.body_id().and_then(super::nautilus::armor_texture) {
-                push_body(v, "nautilus_armor#main", texture, white);
-            }
+            body_equipment(m, worn, "nautilus_armor#main", v);
             if m.extra.saddled() {
                 push(
                     v,
@@ -1311,8 +1352,7 @@ pub struct WornArmor<'a> {
     /// Per slot (`equipment::ARMOR`'s order: head, chest, legs, feet) the
     /// asset's layers in vanilla's layer type for that mob, and its trim.
     pub armor: [Option<WornPiece<'a>>; 4],
-    /// The body slot's asset layers in the mob's body layer type
-    /// (`wolf_body`, `horse_body`), when the mob draws one.
+    /// Body asset layers (`wolf_body`, `horse_body`, `llama_body`, `nautilus_body`).
     pub body: Option<&'a EquipmentLayers>,
 }
 /// One armour slot of [`WornArmor`].
@@ -1364,14 +1404,15 @@ fn humanoid_armor(m: &Mob, worn: &WornArmor, v: &mut Vec<Layer>) {
     let Some(base) = model.strip_suffix("#main") else {
         return;
     };
-    use mod_api::EquipmentRenderSlot as Worn;
+    use mod_api::{ArmorLayerSlot, EquipmentRenderSlot as Worn};
+    let hidden_stock = super::stock_layer_mask::hidden_stock_layers();
     let slots = [
-        ("helmet", Worn::Head),
-        ("chestplate", Worn::Chest),
-        ("leggings", Worn::Legs),
-        ("boots", Worn::Feet),
+        ("helmet", Worn::Head, ArmorLayerSlot::Head),
+        ("chestplate", Worn::Chest, ArmorLayerSlot::Chest),
+        ("leggings", Worn::Legs, ArmorLayerSlot::Legs),
+        ("boots", Worn::Feet, ArmorLayerSlot::Feet),
     ];
-    for (i, (slot, (layer, part))) in horizon_items::equipment::ARMOR
+    for (i, (slot, (layer, part, armor_slot))) in horizon_items::equipment::ARMOR
         .into_iter()
         .zip(slots)
         .enumerate()
@@ -1379,25 +1420,31 @@ fn humanoid_armor(m: &Mob, worn: &WornArmor, v: &mut Vec<Layer>) {
         let Some(piece) = &worn.armor[i] else {
             continue;
         };
+        let (show_base, show_trim, show_glint) = hidden_stock.armor_visibility(armor_slot);
+        if !show_base && !show_trim && !show_glint {
+            continue;
+        }
         let stack = m.extra.slot_stack(slot);
         let model = interned(format_args!("{base}#{layer}"));
-        for (texture, undyed) in piece.layers {
-            let color = armor_tint(*undyed, stack);
-            if color == 0 {
-                continue;
+        if show_base {
+            for (texture, undyed) in piece.layers {
+                let color = armor_tint(*undyed, stack);
+                if color == 0 {
+                    continue;
+                }
+                v.push(Layer {
+                    model: model.clone(),
+                    texture: interned(format_args!("{texture}")),
+                    color,
+                    full_bright: false,
+                    scroll: 0.0,
+                    worn: Some(part),
+                });
             }
-            v.push(Layer {
-                model: model.clone(),
-                texture: interned(format_args!("{texture}")),
-                color,
-                full_bright: false,
-                scroll: 0.0,
-                worn: Some(part),
-            });
         }
         // `EquipmentLayerRenderer.renderLayers`: the trim over the armour layers,
         // drawn white (`RenderTypes.armorTrim`), with the armour's glint.
-        if let Some(trim) = &piece.trim {
+        if show_trim && let Some(trim) = &piece.trim {
             v.push(Layer {
                 model: model.clone(),
                 texture: interned(format_args!("{trim}")),
@@ -1406,6 +1453,23 @@ fn humanoid_armor(m: &Mob, worn: &WornArmor, v: &mut Vec<Layer>) {
                 scroll: 0.0,
                 worn: Some(part),
             });
+        }
+        // A visible, resolved trim can carry the foil. Queue candidate masks after it so
+        // the draw loop can fall back if equipment visibility or sprite lookup rejects it.
+        if !show_base && show_glint && super::gear::enchanted(m, slot) {
+            for (texture, undyed) in piece.layers {
+                let color = armor_tint(*undyed, stack);
+                if color != 0 {
+                    v.push(Layer {
+                        model: model.clone(),
+                        texture: interned(format_args!("{texture}")),
+                        color,
+                        full_bright: false,
+                        scroll: 0.0,
+                        worn: Some(part),
+                    });
+                }
+            }
         }
     }
 }
@@ -1775,7 +1839,7 @@ fn draw_normals(
                 let pos = m.transform_point3(glam::Vec3::new(v[0], v[1], v[2]) / 16.0);
                 // The armour glint scrolls the layer's model UV in the shader;
                 // the item path already passed its transformed UV.
-                let glint_uv = if overlay == ARMOR_GLINT {
+                let glint_uv = if matches!(overlay, ARMOR_GLINT | ARMOR_GLINT_ONLY) {
                     [v[3], v[4]]
                 } else if core {
                     // Its signed V tags the source rect for the resource-pack model
@@ -2025,6 +2089,22 @@ pub fn packs(data: &MobData) -> RenderPacks<'_> {
 
 thread_local! {
     static LAYER_POOL: std::cell::RefCell<Vec<Vec<Layer>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Standalone dynamic GPU texture handle for the player/mannequin body currently being
+    /// rendered, set by [`with_dynamic_skin`].
+    static DYNAMIC_SKIN: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with `handle` active as the standalone dynamic GPU texture for an avatar's skin.
+pub fn with_dynamic_skin<R>(handle: Option<u32>, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DYNAMIC_SKIN.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = DYNAMIC_SKIN.with(|cell| cell.replace(handle));
+    let _guard = Reset(previous);
+    f()
 }
 struct PooledLayers(Vec<Layer>);
 impl PooledLayers {
@@ -2149,6 +2229,7 @@ pub fn render_skinned_with_packs(
         parts,
         out,
         Some(skin),
+        false,
         hands,
     );
 }
@@ -2407,11 +2488,22 @@ pub fn shoulder_parrot(
         super::body_anim::ParrotPose::OnShoulder,
         0.0,
     );
-    let y = if avatar.extra.crouching { -1.3 } else { -1.5 };
+    let y = shoulder_parrot_y(avatar.extra.crouching, anim::legacy_crouch_attachment_y());
     let x = if left { 0.4 } else { -0.4 };
     let base = base * glam::Mat4::from_translation(glam::Vec3::new(x, y, 0.0));
     // ParrotModel's cutout render type with OverlayTexture.NO_OVERLAY.
     draw(model, base, &poses, uv, 0xFFFF_FFFF, light, 0, out);
+}
+/// `ParrotOnShoulderLayer.submitOnShoulder`'s shoulder height. 1.8.9's crouch
+/// pose leaves the body where it stands, so the parrot follows the body down
+/// 3.2 model pixels (0.2 blocks) from vanilla's -1.3 to -1.5. `attachment_y`
+/// is in model pixels; the translation is in blocks.
+fn shoulder_parrot_y(crouching: bool, attachment_y: f32) -> f32 {
+    if crouching {
+        -1.3 + attachment_y / 16.0
+    } else {
+        -1.5
+    }
 }
 /// `ParrotRenderer.getVariantTexture` for `Parrot.Variant.byId` (an id out
 /// of range is clamped).
@@ -2474,6 +2566,39 @@ pub fn render_layers_with_hidden(
     let base = base_transform(m, alpha, camera);
     render_visible(
         m, alpha, base, atlas, light, data, worn, extra, None, hidden, parts, out, None,
+    );
+}
+/// Draws only the worn armour layers of `m` (`extra` for players, `worn` for humanoid mobs),
+/// respecting the active `EquipmentScope` and `StockLayerScope`. Used by
+/// `StockLayerDraw::draw_stock_layer` to redraw a hidden armour pass without redrawing the body
+/// or other stock layers.
+pub fn render_armor_only(
+    m: &Mob,
+    (alpha, camera, light): (f32, glam::DVec3, u32),
+    atlas: Atlas,
+    data: &MobData,
+    worn: &WornArmor,
+    extra: &[(&Part, [f32; 4], u32, u32, bool)],
+    out: &mut Vec<Vertex>,
+) {
+    let base = base_transform(m, alpha, camera);
+    render_visible_with_packs(
+        m,
+        alpha,
+        base,
+        atlas,
+        light,
+        data,
+        &packs(data),
+        worn,
+        extra,
+        None,
+        Default::default(),
+        None,
+        out,
+        None,
+        true,
+        None,
     );
 }
 /// `LivingEntityRenderer.getRenderType` for a body no one sees (`isBodyVisible` false, invisible
@@ -2895,7 +3020,7 @@ fn render_visible(
     let packs = packs(data);
     render_visible_with_packs(
         m, alpha, base, atlas, light, data, &packs, worn, extra, paint, hidden, parts, out, skin,
-        None,
+        false, None,
     );
 }
 
@@ -2916,6 +3041,7 @@ fn render_visible_with_packs(
     parts: Option<&mut Option<mod_api::PosedParts>>,
     out: &mut Vec<Vertex>,
     skin: Option<&mut super::skin::Skin>,
+    armor_only: bool,
     hands: Option<&mut HeldTransforms>,
 ) {
     // The armour is a layer: none for a spectator.
@@ -3036,10 +3162,16 @@ fn render_visible_with_packs(
         }
     }
     let mut all_layers = PooledLayers::take();
-    layers_into(m, s.age, worn, &mut all_layers);
+    if armor_only {
+        if layers_shown(m) {
+            humanoid_armor(m, worn, &mut all_layers);
+        }
+    } else {
+        layers_into(m, s.age, worn, &mut all_layers);
+    }
     // WardenRenderer: the translucent emissive layers fade with the animations. They are
     // `LivingEntityEmissiveLayer`s that aren't `alwaysVisible`: none on an invisible body.
-    if m.species() == Species::Warden && !m.is_invisible() {
+    if !armor_only && m.species() == Species::Warden && !m.is_invisible() {
         for (model, texture, a) in super::warden::emissive_layers(m, alpha) {
             if a > 0.0 {
                 all_layers.push(Layer {
@@ -3053,6 +3185,9 @@ fn render_visible_with_packs(
             }
         }
     }
+    let dynamic_handle = DYNAMIC_SKIN
+        .with(std::cell::Cell::get)
+        .filter(|_| avatar(m));
     // The GPU path takes the whole mob or none of it, so its draws keep their
     // order: only plain draws of models it can pose (no custom models,
     // translucent body or energy swirl, which the CPU path changes after
@@ -3060,7 +3195,8 @@ fn render_visible_with_packs(
     let mut skin = skin;
     let posable = match skin.as_deref_mut() {
         Some(skin) => {
-            custom_body.is_none()
+            dynamic_handle.is_none()
+                && custom_body.is_none()
                 && extra.is_empty()
                 && m.species() != Species::SulfurCube
                 && (!translucent_body(m)
@@ -3129,14 +3265,22 @@ fn render_visible_with_packs(
     let draw_body = |out: &mut Vec<Vertex>, skin: &mut Option<&mut super::skin::Skin>| {
         // A player or mannequin whose skin has no atlas sprite (an evicted or
         // never stored download) draws with its default skin, not invisibly.
-        let drawn = sprite(texture).or_else(|| Some((texture, atlas(texture)?)));
-        let uv = drawn.map(|(_, uv)| uv).or_else(|| {
-            if avatar(m) {
-                atlas(&m.kind.texture)
-            } else {
-                None
-            }
-        });
+        let drawn = if dynamic_handle.is_some() {
+            None
+        } else {
+            sprite(texture).or_else(|| Some((texture, atlas(texture)?)))
+        };
+        let uv = if dynamic_handle.is_some() {
+            Some([0.0, 0.0, 1.0, 1.0])
+        } else {
+            drawn.map(|(_, uv)| uv).or_else(|| {
+                if avatar(m) {
+                    atlas(&m.kind.texture)
+                } else {
+                    None
+                }
+            })
+        };
         if let (Some(tint), Some(uv)) = (paint, uv) {
             let start = out.len();
             let first_job = skin.as_deref().map(|skin| skin.frame.jobs.len());
@@ -3152,6 +3296,19 @@ fn render_visible_with_packs(
                 body_overlay(m, alpha),
                 out,
             );
+            let body_end = out.len();
+            if let Some(handle) = dynamic_handle {
+                let dynamic_layer = if translucent_body(m) || tint >> 24 != 0xFF {
+                    crate::gfx::DYNAMIC_TRANSLUCENT_OVERLAY
+                } else {
+                    crate::gfx::DYNAMIC_OPAQUE_OVERLAY
+                };
+                let glint_uv = crate::gfx::encode_dynamic_texture_handle(handle);
+                for v in &mut out[start..body_end] {
+                    v.layer = (v.layer & !0xffff) | dynamic_layer;
+                    v.glint_uv = glint_uv;
+                }
+            }
             if let Some(glow) = drawn.and_then(|(name, _)| emissive_uv(name)) {
                 put(
                     skin,
@@ -3200,7 +3357,7 @@ fn render_visible_with_packs(
                 }
             }
             // A body below full alpha (`forceTransparent`'s 654311423) blends too.
-            if translucent_body(m) || tint >> 24 != 0xFF {
+            if dynamic_handle.is_none() && (translucent_body(m) || tint >> 24 != 0xFF) {
                 mark_oit(&mut out[start..]);
                 if let (Some(skin), Some(first)) = (skin.as_deref_mut(), first_job) {
                     for job in &mut skin.frame.jobs[first..] {
@@ -3225,6 +3382,8 @@ fn render_visible_with_packs(
     let mut layer_poses = Option::<anim::PooledPoses>::None;
     let body_keys = [&*model_key, cem_key];
     let shown = shown_equipment();
+    let hidden_stock = super::stock_layer_mask::hidden_stock_layers();
+    let mut foil_slot = None;
     // The armour slot whose first base layer has drawn (the glint's layer).
     let mut armor_base_seen = [false; 6];
     for (i, layer) in all_layers.iter().enumerate() {
@@ -3309,7 +3468,13 @@ fn render_visible_with_packs(
         // base layer when the piece has no trim, and on the trim layer.
         let overlay = match armor_slot(&layer.model) {
             Some(slot) if super::gear::enchanted(m, slot) => {
-                let (base, trim) = armor_glint_overlays(true, super::gear::trimmed(m, slot));
+                let trim_visible = layer.worn.is_none_or(|worn_slot| {
+                    !shown.hides(worn_slot, mod_api::EquipmentRenderPart::Trim)
+                        && super::stock_layer_mask::armor_layer_slot(worn_slot)
+                            .is_none_or(|aslot| hidden_stock.armor_visibility(aslot).1)
+                });
+                let (base, trim) =
+                    armor_glint_overlays(true, super::gear::trimmed(m, slot) && trim_visible);
                 if layer.texture.starts_with("horizon/trim/") {
                     trim
                 } else if armor_base_seen[slot] {
@@ -3322,7 +3487,7 @@ fn render_visible_with_packs(
             Some(_) => 0,
             None => overlay,
         };
-        // What it wears, as a mod's `render_worn_equipment` lets it be drawn.
+        // What it wears, as a mod's `render_worn_equipment` and hidden stock layers let it be drawn.
         let (color, overlay) = match layer.worn {
             Some(slot) => {
                 let base_part = mod_api::EquipmentRenderPart::Base;
@@ -3331,13 +3496,49 @@ fn render_visible_with_packs(
                 if trim && shown.hides(slot, mod_api::EquipmentRenderPart::Trim) {
                     continue;
                 }
-                match shown_draw(&shown, slot, base_part, layer.color, overlay) {
-                    Some(color_and_overlay) => color_and_overlay,
-                    None => continue,
+                if let Some(armor_slot) = super::stock_layer_mask::armor_layer_slot(slot) {
+                    let (show_base, show_trim, show_glint) =
+                        hidden_stock.armor_visibility(armor_slot);
+                    if trim && !show_trim {
+                        continue;
+                    }
+                    if !trim && !show_base {
+                        if overlay == ARMOR_GLINT
+                            && foil_slot != Some(slot)
+                            && show_glint
+                            && !shown.hides(slot, base_part)
+                            && !shown.hides(slot, mod_api::EquipmentRenderPart::Glint)
+                        {
+                            (
+                                tinted(layer.color, shown.tint_color(slot)),
+                                ARMOR_GLINT_ONLY,
+                            )
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        let overlay = if overlay == ARMOR_GLINT && !show_glint {
+                            0
+                        } else {
+                            overlay
+                        };
+                        match shown_draw(&shown, slot, base_part, layer.color, overlay) {
+                            Some(color_and_overlay) => color_and_overlay,
+                            None => continue,
+                        }
+                    }
+                } else {
+                    match shown_draw(&shown, slot, base_part, layer.color, overlay) {
+                        Some(color_and_overlay) => color_and_overlay,
+                        None => continue,
+                    }
                 }
             }
             None => (layer.color, overlay),
         };
+        if matches!(overlay, ARMOR_GLINT | ARMOR_GLINT_ONLY) {
+            foil_slot = layer.worn;
+        }
         // The `.jem`'s bones with a texture of their own draw in it on the layer the file is
         // for, and not at all on an overlay that keeps its own texture over the model (EMF
         // leaves them out of the layers drawn over the main model).
@@ -3366,7 +3567,9 @@ fn render_visible_with_packs(
             overlay,
             out,
         );
-        if let Some(glow) = emissive_uv(drawn) {
+        if overlay != ARMOR_GLINT_ONLY
+            && let Some(glow) = emissive_uv(drawn)
+        {
             put(
                 &mut skin,
                 part,
@@ -3397,7 +3600,9 @@ fn render_visible_with_packs(
                     overlay,
                     out,
                 );
-                if let Some(glow) = bone.glow {
+                if overlay != ARMOR_GLINT_ONLY
+                    && let Some(glow) = bone.glow
+                {
                     put(
                         &mut skin,
                         part,
@@ -3446,6 +3651,9 @@ fn render_visible_with_packs(
                 vertex.layer |= u32::from(EYES_TIER) << 16;
             }
         }
+    }
+    if armor_only {
+        return;
     }
     // EnergySwirlLayer: the armour model, additive, scrolling over the sprite.
     if let Some((model, texture, x_offset)) = energy_swirl(m, s.age)
@@ -4400,6 +4608,7 @@ mod tests {
             armor_toughness: 0.0,
             knockback_resistance: 0.0,
             jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
             attributes: Arc::default(),
             item_stack_limits: Default::default(),
             attribute_bounds: Default::default(),
@@ -4542,6 +4751,15 @@ mod tests {
     }
 
     #[test]
+    fn legacy_crouch_moves_the_shoulder_parrot_to_minus_one_point_five_blocks() {
+        let legacy = anim::legacy_crouch_attachment_y_for(true);
+        assert_eq!(legacy, -3.2);
+        assert_eq!(shoulder_parrot_y(true, legacy), -1.5);
+        assert_eq!(shoulder_parrot_y(true, 0.0), -1.3);
+        assert_eq!(shoulder_parrot_y(false, legacy), -1.5);
+    }
+
+    #[test]
     fn shoulder_parrot_textures_follow_the_variant() {
         assert_eq!(shoulder_parrot_texture(0), "entity/parrot/parrot_red_blue");
         assert_eq!(shoulder_parrot_texture(4), "entity/parrot/parrot_grey");
@@ -4556,7 +4774,7 @@ mod tests {
     #[test]
     fn villager_layers_name_textures_that_exist() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             return;
         }
@@ -4592,7 +4810,7 @@ mod tests {
     #[test]
     fn sulfur_cube_opaque_core_is_submitted_before_its_translucent_shell() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             return;
         }
@@ -4688,7 +4906,7 @@ mod tests {
     #[test]
     fn copper_golem_eyes_are_drawn_on_the_body_model() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             return;
         }
@@ -4746,7 +4964,7 @@ mod tests {
     #[test]
     fn the_vex_holds_its_item_at_the_small_scale() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             return;
         }
@@ -4789,7 +5007,7 @@ mod tests {
     #[test]
     fn villagers_and_traders_hold_items_in_crossed_arms() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             return;
         }
@@ -4910,7 +5128,7 @@ mod tests {
     #[test]
     fn the_phantom_model_sits_in_its_box() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             return;
         }
@@ -4957,7 +5175,7 @@ mod tests {
             .contains(&ARMOR_GLINT)
         );
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             return;
         }
@@ -5064,7 +5282,7 @@ mod tests {
     #[test]
     fn a_jeb_sheep_cycles_its_wool_colour_and_keeps_the_undercoat() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             return;
         }
@@ -5161,7 +5379,7 @@ mod scroll_tests {
     #[test]
     fn a_sheared_dyed_sheep_keeps_its_wool_undercoat() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             return;
         }
@@ -5218,7 +5436,7 @@ mod scroll_tests {
     #[test]
     fn no_two_part_names_share_a_key() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             return;
         }
@@ -5255,7 +5473,7 @@ mod scroll_tests {
     fn benchmark_mob_farm_geometry() {
         use std::{hash::Hasher, hint::black_box, time::Instant};
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         if !root.join("entity-models.json").exists() {
             return;
         }
@@ -6158,6 +6376,172 @@ mod texture_table_tests {
         Mob::new(1, Arc::new(kind), horizon_core::geometry::Vec3::ZERO, 0.0)
     }
 
+    /// #21100: a server's pack variant draws with the textures and model its
+    /// synchronized entry names (`WolfRenderer`, `PigRenderer`, `CowRenderer`,
+    /// `ZombieNautilusRenderer`), as a vanilla client draws it.
+    #[test]
+    fn a_synced_pack_variant_draws_its_entrys_textures_and_model() {
+        use horizon_core::json_nbt::json_to_tag;
+        use serde_json::json;
+        // The looks are process-global: keep a configuration finishing (which
+        // reinstalls them) out of this test's assertions.
+        let _looks = crate::mobs::pack_variants::looks_test_guard();
+        let mut registries = horizon_protocol::registry::Dynamic::default();
+        let mut sync = |registry: &str, name: &str, data: serde_json::Value| {
+            registries
+                .registries
+                .entry(format!("minecraft:{registry}"))
+                .or_default()
+                .push((name.to_owned(), Some(json_to_tag(&data).unwrap())));
+        };
+        let wolf = |stem: &str| {
+            json!({"wild": format!("looks:entity/wolf/{stem}"),
+                "tame": format!("looks:entity/wolf/{stem}_tame"),
+                "angry": format!("looks:entity/wolf/{stem}_angry")})
+        };
+        sync(
+            "wolf_variant",
+            "looks:ghost",
+            json!({"assets": wolf("ghost"), "baby_assets": wolf("ghost_baby")}),
+        );
+        sync(
+            "pig_variant",
+            "looks:frost",
+            json!({"asset_id": "looks:entity/pig/frost",
+                "baby_asset_id": "looks:entity/pig/frost_baby", "model": "cold"}),
+        );
+        sync(
+            "cow_variant",
+            "looks:sand",
+            json!({"asset_id": "minecraft:entity/cow/sand",
+                "baby_asset_id": "minecraft:entity/cow/sand_baby", "model": "warm"}),
+        );
+        sync(
+            "zombie_nautilus_variant",
+            "looks:reef",
+            json!({"asset_id": "looks:entity/nautilus/reef", "model": "warm"}),
+        );
+        sync(
+            "cat_variant",
+            "looks:void",
+            json!({"asset_id": "looks:entity/cat/void",
+                "baby_asset_id": "looks:entity/cat/void_baby"}),
+        );
+        sync(
+            "chicken_variant",
+            "looks:plump",
+            json!({"asset_id": "looks:entity/chicken/plump",
+                "baby_asset_id": "looks:entity/chicken/plump_baby", "model": "cold"}),
+        );
+        sync(
+            "frog_variant",
+            "looks:pond",
+            json!({"asset_id": "looks:entity/frog/pond"}),
+        );
+        // The game's own pale wolf and black cat, synced like any entry: they
+        // are the names an out-of-range index used to resolve to.
+        sync(
+            "wolf_variant",
+            "minecraft:pale",
+            json!({"assets": wolf("pale_synced"), "baby_assets": wolf("pale_synced_baby")}),
+        );
+        sync(
+            "cat_variant",
+            "minecraft:black",
+            json!({"asset_id": "looks:entity/cat/black_synced",
+                "baby_asset_id": "looks:entity/cat/black_synced_baby"}),
+        );
+        crate::mobs::pack_variants::install_synced_looks(&registries);
+        let of = |species, name| {
+            let mut m = mob_of_species(species);
+            m.extra.variant = crate::mobs::finalize::add_variant(species, name);
+            m
+        };
+        let mut wolf = of(Species::Wolf, "looks:ghost");
+        assert_eq!(body(&wolf).1, "looks:entity/wolf/ghost");
+        wolf.extra.anger = 1;
+        assert_eq!(body(&wolf).1, "looks:entity/wolf/ghost_angry");
+        wolf.extra.tame = true;
+        assert_eq!(body(&wolf).1, "looks:entity/wolf/ghost_tame");
+        wolf.extra.age = -24_000;
+        assert_eq!(body(&wolf).1, "looks:entity/wolf/ghost_baby_tame");
+        let mut pig = of(Species::Pig, "looks:frost");
+        assert_eq!(
+            body(&pig),
+            ("cold_pig#main".into(), "looks:entity/pig/frost".into())
+        );
+        pig.extra.age = -24_000;
+        assert_eq!(
+            body(&pig),
+            ("pig_baby#main".into(), "looks:entity/pig/frost_baby".into())
+        );
+        let mut cow = of(Species::Cow, "looks:sand");
+        assert_eq!(
+            body(&cow),
+            ("warm_cow#main".into(), "entity/cow/sand".into())
+        );
+        cow.extra.age = -24_000;
+        assert_eq!(
+            body(&cow),
+            ("warm_cow_baby#main".into(), "entity/cow/sand_baby".into())
+        );
+        let mut cat = of(Species::Cat, "looks:void");
+        assert_eq!(body(&cat).1, "looks:entity/cat/void");
+        cat.extra.age = -24_000;
+        assert_eq!(body(&cat).1, "looks:entity/cat/void_baby");
+        let reef = of(Species::ZombieNautilus, "looks:reef");
+        assert_eq!(
+            body(&reef),
+            (
+                "zombie_nautilus_coral#main".into(),
+                "looks:entity/nautilus/reef".into()
+            )
+        );
+        let mut chicken = of(Species::Chicken, "looks:plump");
+        assert_eq!(
+            body(&chicken),
+            (
+                "cold_chicken#main".into(),
+                "looks:entity/chicken/plump".into()
+            )
+        );
+        chicken.extra.age = -24_000;
+        assert_eq!(
+            body(&chicken),
+            (
+                "chicken_baby#main".into(),
+                "looks:entity/chicken/plump_baby".into()
+            )
+        );
+        let frog = of(Species::Frog, "looks:pond");
+        assert_eq!(
+            body(&frog),
+            ("frog#main".into(), "looks:entity/frog/pond".into())
+        );
+        // A builtin index draws its synced entry, but an out-of-range index
+        // names no entry: it must fall back to the tables' clamp (striped,
+        // all_black), not draw the pale wolf / black cat a default name
+        // would resolve to now that those entries are synced.
+        let pale = of(Species::Wolf, "minecraft:pale");
+        assert_eq!(body(&pale).1, "looks:entity/wolf/pale_synced");
+        let mut stray_wolf = mob_of_species(Species::Wolf);
+        stray_wolf.extra.variant = 255;
+        assert_eq!(body(&stray_wolf).1, "entity/wolf/wolf_striped");
+        let black = of(Species::Cat, "minecraft:black");
+        assert_eq!(body(&black).1, "looks:entity/cat/black_synced");
+        let mut stray_cat = mob_of_species(Species::Cat);
+        stray_cat.extra.variant = 255;
+        assert_eq!(body(&stray_cat).1, "entity/cat/cat_all_black");
+        // Leave no synced looks behind for tests that draw the built-in
+        // tables without taking the guard.
+        crate::mobs::pack_variants::install_synced_looks(
+            &horizon_protocol::registry::Dynamic::default(),
+        );
+        // A new configuration's looks replace the drawn ones at once: the pale
+        // wolf is vanilla's own again (`wolf_variant/pale`'s wild asset).
+        assert_eq!(body(&pale).1, "entity/wolf/wolf");
+    }
+
     #[test]
     fn rabbit_texture_table_matches_every_variant_toast_and_age() {
         let mut m = mob_of_species(Species::Rabbit);
@@ -6236,7 +6620,9 @@ mod texture_table_tests {
             (Species::Chicken, "chicken"),
         ] {
             let mut m = mob_of_species(species);
-            for variant in [0u8, 1, 2, 3, 255] {
+            // Past the game's own entries only 255: the indices after them are the
+            // entries packs add (`pack_variants`), which draw with their own textures.
+            for variant in [0u8, 1, 2, 255] {
                 m.extra.variant = variant;
                 let climate = match variant {
                     1 => "warm",
@@ -6292,7 +6678,9 @@ mod texture_table_tests {
         }
 
         let mut frog = mob_of_species(Species::Frog);
-        for variant in [0u8, 1, 2, 3, 255] {
+        // Past the game's own entries only 255: the indices after them are the
+        // entries packs add (`pack_variants`), which draw with their own textures.
+        for variant in [0u8, 1, 2, 255] {
             frog.extra.variant = variant;
             let name = match variant {
                 1 => "warm",
@@ -6470,17 +6858,21 @@ mod texture_table_tests {
             }
         }
         llama.extra.age = 0;
-        for color in DYE_COLORS.iter().copied().chain(["custom"]) {
-            llama
-                .extra
-                .set_body(Some(format!("minecraft:{color}_carpet").into()));
-            let decor = crate::mobs::llama::decor(&llama).expect("carpet decor");
-            let expected = format!("entity/equipment/llama_body/{color}");
-            assert_eq!(decor.0, "llama#decor");
-            assert_eq!(decor.1.as_ref(), expected.as_str());
-        }
+        let carpet_layers = vec![("entity/equipment/llama_body/red".to_owned(), None)];
+        let worn_carpet = super::WornArmor {
+            body: Some(&carpet_layers),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::layers(&llama, 0.0, &worn_carpet)
+                .iter()
+                .map(|l| (l.model.as_ref(), l.texture.as_ref()))
+                .collect::<Vec<_>>(),
+            [("llama#decor", "entity/equipment/llama_body/red")]
+        );
         llama.extra.age = -24_000;
-        assert!(crate::mobs::llama::decor(&llama).is_none());
+        assert!(super::layers(&llama, 0.0, &worn_carpet).is_empty());
+        assert!(crate::mobs::llama::trader_decor(&llama).is_none());
         let mut trader = mob_of_species(Species::TraderLlama);
         for (baby, model, tex) in [
             (
@@ -6495,9 +6887,9 @@ mod texture_table_tests {
             ),
         ] {
             trader.extra.age = if baby { -24_000 } else { 0 };
-            let decor = crate::mobs::llama::decor(&trader).expect("trader decor");
+            let decor = crate::mobs::llama::trader_decor(&trader).expect("trader decor");
             assert_eq!(decor.0, model);
-            assert_eq!(decor.1.as_ref(), tex);
+            assert_eq!(decor.1, tex);
         }
 
         // Panda adult & baby genes.
@@ -6577,24 +6969,24 @@ mod texture_table_tests {
         for (variant, expected) in [
             (0u8, "entity/nautilus/zombie_nautilus"),
             (1, "entity/nautilus/zombie_nautilus_coral"),
-            (2, "entity/nautilus/zombie_nautilus"),
+            (255, "entity/nautilus/zombie_nautilus"),
         ] {
             zombie_nautilus.extra.variant = variant;
             assert_eq!(crate::mobs::nautilus::texture(&zombie_nautilus), expected);
         }
-        for (material, tex_name) in [
-            ("copper", "copper"),
-            ("iron", "iron"),
-            ("golden", "gold"),
-            ("diamond", "diamond"),
-            ("netherite", "netherite"),
-            ("custom", "custom"),
-        ] {
-            let item = format!("minecraft:{material}_nautilus_armor");
-            let tex = crate::mobs::nautilus::armor_texture(&item).expect("nautilus armor");
-            let expected = format!("entity/equipment/nautilus_body/{tex_name}");
-            assert_eq!(tex.as_ref(), expected.as_str());
-        }
-        assert!(crate::mobs::nautilus::armor_texture("minecraft:iron_horse_armor").is_none());
+        nautilus.extra.age = 0;
+        let shell_layers = vec![("entity/equipment/nautilus_body/gold".to_owned(), None)];
+        let worn_shell = super::WornArmor {
+            body: Some(&shell_layers),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::layers(&nautilus, 0.0, &worn_shell)
+                .iter()
+                .map(|l| (l.model.as_ref(), l.texture.as_ref()))
+                .collect::<Vec<_>>(),
+            [("nautilus_armor#main", "entity/equipment/nautilus_body/gold")]
+        );
+        assert!(super::layers(&nautilus, 0.0, &super::WornArmor::default()).is_empty());
     }
 }

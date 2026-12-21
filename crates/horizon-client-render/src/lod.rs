@@ -443,7 +443,9 @@ impl SpanSink for Spans {
 }
 
 /// Sweep-line reduction of a `width x width` footprint starting at `(x, z)`,
-/// appending merged spans directly into `out`.
+/// appending merged spans directly into `out`. `sorted` is scratch for the
+/// counting sort below; it swaps buffers with `events`, so both stay reused
+/// across cells just as `events`/`votes` are.
 ///
 /// A height is drawn in two cases: most of the footprint holds a block there,
 /// or most of the columns that hold one are rooted in the ground. A run is
@@ -470,6 +472,7 @@ fn reduce_spans_into<'a>(
     z: usize,
     width: usize,
     events: &mut Vec<ReduceEvent>,
+    sorted: &mut Vec<ReduceEvent>,
     votes: &mut Vec<ReduceVote>,
     rooted_votes: &mut Vec<ReduceVote>,
     coverage: &mut Vec<(i16, i32)>,
@@ -531,6 +534,8 @@ fn reduce_spans_into<'a>(
         };
         occupied * 2 > columns
     };
+    let mut lo = i16::MAX;
+    let mut hi = i16::MIN;
     for dz in z..z + width {
         for dx in x..x + width {
             let mut previous: Option<(i16, bool)> = None;
@@ -556,11 +561,50 @@ fn reduce_spans_into<'a>(
                     y: span.max,
                     rooted,
                 });
+                lo = lo.min(span.min).min(span.max);
+                hi = hi.max(span.min).max(span.max);
                 previous = Some((span.max, rooted));
             }
         }
     }
-    events.sort_unstable_by_key(|event| event.y);
+    // The sweep only reads events grouped by y in ascending order: a segment
+    // is emitted before any event at its top y is applied, and the vote,
+    // light and rooted updates within one y commute (all are additive), so
+    // any intra-y order yields the same spans. Terrain spans live in a few
+    // hundred y values, so for a large footprint a counting sort over that
+    // range replaces the unstable sort's comparisons and moves; small
+    // footprints keep the sort.
+    let range = (i32::from(hi) - i32::from(lo) + 1) as usize;
+    if events.len() >= 128 && (1..=512).contains(&range) {
+        let mut starts = [0u32; 512];
+        for event in events.iter() {
+            starts[(i32::from(event.y) - i32::from(lo)) as usize] += 1;
+        }
+        let mut next = 0u32;
+        for slot in &mut starts[..range] {
+            let count = *slot;
+            *slot = next;
+            next += count;
+        }
+        sorted.clear();
+        sorted.resize(
+            events.len(),
+            ReduceEvent {
+                material: (BlockStateId(0), 0, 0),
+                change: 0,
+                y: 0,
+                rooted: false,
+            },
+        );
+        for &event in events.iter() {
+            let slot = &mut starts[(i32::from(event.y) - i32::from(lo)) as usize];
+            sorted[*slot as usize] = event;
+            *slot += 1;
+        }
+        std::mem::swap(events, sorted);
+    } else {
+        events.sort_unstable_by_key(|event| event.y);
+    }
     let mut emitted = false;
     let mut sky = [0i32; 16];
     let mut block = [0i32; 16];
@@ -1295,13 +1339,22 @@ impl Column {
             return columns[z * 16 + x].clone();
         }
         let mut spans = Spans::new();
+        // Size the sweep buffers once from the footprint's span count
+        // instead of paying realloc-and-copy growth on every cell.
+        let mut total = 0usize;
+        for dz in z..z + width {
+            for dx in x..x + width {
+                total += columns[dz * 16 + dx].spans.len();
+            }
+        }
         reduce_spans_into(
             |dx, dz| columns[dz * 16 + dx].spans.as_slice(),
             x,
             z,
             width,
+            &mut Vec::with_capacity(total * 2),
             &mut Vec::new(),
-            &mut Vec::new(),
+            &mut Vec::with_capacity(8),
             &mut Vec::new(),
             &mut Vec::new(),
             &mut spans,
@@ -1541,13 +1594,8 @@ fn unpack_section_light<'a>(
     light: &'a crate::chunk::Light,
     buf: &'a mut [u8; 4096],
 ) -> &'a [u8; 4096] {
-    match light {
-        crate::chunk::Light::Full(a) => a,
-        other => {
-            other.copy_run(0, buf);
-            buf
-        }
-    }
+    light.copy_run(0, buf);
+    buf
 }
 
 #[inline]
@@ -1561,7 +1609,6 @@ fn below_boundary<'a>(
     } else {
         match &sections[sy - 1].light {
             crate::chunk::Light::Uniform(v) => BoundaryLight::Uniform(*v),
-            crate::chunk::Light::Full(a) => BoundaryLight::Slice(&a.as_chunks::<256>().0[15]),
             light => {
                 light.copy_run(15 << 8, buf);
                 BoundaryLight::Slice(buf)
@@ -1581,7 +1628,6 @@ fn above_boundary<'a>(
     } else {
         match &sections[sy + 1].light {
             crate::chunk::Light::Uniform(v) => BoundaryLight::Uniform(*v),
-            crate::chunk::Light::Full(a) => BoundaryLight::Slice(&a.as_chunks::<256>().0[0]),
             light => {
                 light.copy_run(0, buf);
                 BoundaryLight::Slice(buf)
@@ -1600,13 +1646,8 @@ fn below_light_slice<'a>(
         buf.fill(0);
         buf
     } else {
-        match &sections[sy - 1].light {
-            crate::chunk::Light::Full(a) => &a.as_chunks::<256>().0[15],
-            light => {
-                light.copy_run(15 << 8, buf);
-                buf
-            }
-        }
+        sections[sy - 1].light.copy_run(15 << 8, buf);
+        buf
     }
 }
 
@@ -1620,13 +1661,8 @@ fn above_light_slice<'a>(
         buf.fill(0xF0);
         buf
     } else {
-        match &sections[sy + 1].light {
-            crate::chunk::Light::Full(a) => &a.as_chunks::<256>().0[0],
-            light => {
-                light.copy_run(0, buf);
-                buf
-            }
-        }
+        sections[sy + 1].light.copy_run(0, buf);
+        buf
     }
 }
 
@@ -1773,7 +1809,7 @@ fn summarize_global_section(
     let mut below_buf = [0u8; 256];
     let mut above_buf = [0u8; 256];
     section.blocks.unpack(&mut blocks);
-    section.biomes.unpack(&mut biomes);
+    section.quart_biomes(&mut biomes);
     let block_layers = blocks.as_chunks::<256>().0;
     if let crate::chunk::Light::Uniform(v) = section.light {
         let below = below_boundary(sections, sy, &mut below_buf);
@@ -1924,7 +1960,7 @@ fn summarize_sections(min_y: i32, sections: &[Arc<Section>], kinds: &[u8]) -> Ar
                             }
                         }
                     } else {
-                        section.biomes.unpack(&mut biomes);
+                        section.quart_biomes(&mut biomes);
                         for (col, column) in columns.iter_mut().enumerate() {
                             let l0 = pack_span_light(max_light(v, below.get(col)), emission);
                             let l15 = pack_span_light(max_light(v, above.get(col)), emission);
@@ -1954,7 +1990,7 @@ fn summarize_sections(min_y: i32, sections: &[Arc<Section>], kinds: &[u8]) -> Ar
                         }
                     }
                 } else {
-                    section.biomes.unpack(&mut biomes);
+                    section.quart_biomes(&mut biomes);
                     let light_slice = unpack_section_light(&section.light, &mut light_buf);
                     let below = below_light_slice(sections, sy, &mut below_buf);
                     let above = above_light_slice(sections, sy, &mut above_buf);
@@ -1971,7 +2007,7 @@ fn summarize_sections(min_y: i32, sections: &[Arc<Section>], kinds: &[u8]) -> Ar
             }
             SectionBlocks::Paletted => {
                 section.blocks.unpack_ids_mapped(&mut ids, &IDENTITY_256);
-                section.biomes.unpack(&mut biomes);
+                section.quart_biomes(&mut biomes);
                 let id_layers = ids.as_chunks::<256>().0;
                 if let crate::chunk::Light::Uniform(v) = section.light {
                     let below = below_boundary(sections, sy, &mut below_buf);
@@ -2732,6 +2768,7 @@ impl ReducedColumns {
                 let mut offsets = Vec::with_capacity(count + 1);
                 offsets.push(0u32);
                 let mut events = Vec::new();
+                let mut sorted = Vec::new();
                 let mut votes = Vec::new();
                 let mut rooted_votes = Vec::new();
                 let mut coverage = Vec::new();
@@ -2743,6 +2780,7 @@ impl ReducedColumns {
                             z * width,
                             width,
                             &mut events,
+                            &mut sorted,
                             &mut votes,
                             &mut rooted_votes,
                             &mut coverage,
@@ -3014,6 +3052,7 @@ fn summarize_observed(
 /// bounded set of visited summaries are retained.
 pub struct Lod {
     shared: Arc<Shared>,
+    source: Option<Arc<dyn LodSource>>,
     thread: Option<thread::JoinHandle<()>>,
     mesh_threads: Vec<thread::JoinHandle<()>>,
     results: mpsc::Receiver<Done>,
@@ -3146,6 +3185,16 @@ impl Lod {
     pub fn new(source: Arc<dyn LodSource>, context: Arc<WorkerContext>) -> Self {
         Self::assemble(Some(source), Some(context), true)
     }
+    pub fn source_invalidated(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|source| source.invalidated())
+    }
+    pub fn source_validation_accepted(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|source| source.validation_accepted())
+    }
     /// Scheduler-only instance for tests: no worker threads, so a test can
     /// pop the jobs it queued and finish samples itself.
     #[cfg(test)]
@@ -3160,6 +3209,7 @@ impl Lod {
         let keeps_observed = source
             .as_ref()
             .is_some_and(|source| source.keeps_observed());
+        let source_for_status = source.clone();
         let cores = horizon_threads::worker_count();
         let waiting = source.as_ref().and_then(|source| source.waiting_samplers());
         let sampler_threads = sampler_threads(cores, waiting);
@@ -3402,6 +3452,7 @@ impl Lod {
 
         Self {
             shared,
+            source: source_for_status,
             thread: handle,
             mesh_threads,
             results,
@@ -3948,6 +3999,12 @@ impl Lod {
     /// meshed as soon as it is.
     pub fn sampling(&self) -> bool {
         !self.pending.is_empty()
+    }
+    /// Whether tiles that left the selection are still waiting on replacement
+    /// meshes (`removed_pending`) or ready to be drained (`removed`) before the
+    /// renderer can drop them.
+    pub fn has_pending_removals(&self) -> bool {
+        !self.removed_pending.is_empty() || !self.removed.is_empty()
     }
     /// Keeps a visited chunk's summary, unless it is unchanged; still restores
     /// cached detail when the column's current fine tile lost it across a replan.
@@ -5691,6 +5748,7 @@ mod tests {
     fn no_block_facts() -> BlockFacts {
         BlockFacts {
             states: Vec::new(),
+            contacts: Default::default(),
             air: BlockStateId(0),
             woods: Default::default(),
             sign_texts: Default::default(),
@@ -8591,15 +8649,25 @@ mod tests {
         lod.active.insert(child);
         lod.unmeshed.insert(child);
         lod.removed_pending.insert(parent);
+        assert!(lod.has_pending_removals());
         lod.release_removed();
         assert!(
             lod.removed().is_empty(),
             "removed before the replacement was meshed"
         );
+        assert!(
+            lod.has_pending_removals(),
+            "blocked removal must keep pending-removals gate active"
+        );
         lod.meshed.insert(child);
         lod.unmeshed.remove(&child);
         lod.release_removed();
+        assert!(
+            lod.has_pending_removals(),
+            "undrained removed list still counts as pending until taken"
+        );
         assert_eq!(lod.removed(), [parent]);
+        assert!(!lod.has_pending_removals());
         // Out of range: nothing overlaps it, so it may fade out at once.
         let gone = TileKey {
             x: 100,

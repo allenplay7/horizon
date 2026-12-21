@@ -114,7 +114,7 @@ use gpui::{
     SharedString, Stateful, Subscription, Window, WindowBounds, WindowOptions,
 };
 use horizon_launcher::account::{self, Accounts, SignIn, SignInState};
-use horizon_launcher::backend::{self, Job, Msg, Release, Running, Settings, Updates};
+use horizon_launcher::backend::{self, Job, Msg, PlayFound, Release, Running, Settings, Updates};
 use horizon_launcher::build_import;
 use horizon_launcher::i18n::{self, tr, trf};
 use horizon_launcher::instances;
@@ -221,6 +221,9 @@ struct Crash {
     copied: bool,
     /// The game refused its folder leases before it started (exit 78): no game log exists.
     leases_refused: bool,
+    /// The game refused its prepared resources: the version to prepare again, and the instance
+    /// to start once that is done ("Prepare again").
+    prepare: Option<(String, Option<String>)>,
 }
 
 /// What the Prepare error's notice offers to do about it.
@@ -396,7 +399,7 @@ struct Launcher {
     native_stopping: bool,
     /// A build waiting for its base version's preparation, or for an install of it, kept as it
     /// was started (#18659).
-    native_prepare_first: Option<native_mods::prepare_first::Waiting>,
+    native_prepare_first: Option<native_build::Pending>,
     /// Where the build under way is, for the card's stages and bar.
     native_progress: Option<native_mods::Progress>,
     /// The first build's one-time download (the compiler), in bytes; `None` once it is there.
@@ -418,6 +421,14 @@ struct Launcher {
     consent_error: Option<String>,
     /// The instance (id) the build under way, or the last one's error, is for.
     native_for: Option<String>,
+    /// The last build asked for (its instance id, its base when one was given or resolved,
+    /// and its back-up choice): Install for missing build tools resumes that build, not
+    /// the instance and version now selected.
+    native_failed_request: Option<(String, Option<String>, bool)>,
+    /// The build-tools installation under way (`install_tools_button`): the build it resumes
+    /// when it ends. A build started meanwhile clears it, so its end then applies nothing
+    /// over that build.
+    native_tools_install: Option<(String, Option<String>, bool)>,
     /// The native mods the build under way (or the last one) was given (`native_build.rs`).
     native_built_mods: Vec<String>,
     /// Where truncating texts were laid out, for their full-text hover labels (`glass_ui::cut`).
@@ -532,6 +543,9 @@ struct Launcher {
     sign_in_target: Option<account::Account>,
     auth_busy: HashMap<String, u64>,
     auth_next: u64,
+    /// An ownership recheck Play asked for while another account job for its account was
+    /// running: run when that job ends, so the check is not lost ([`Launcher::recheck_ownership`]).
+    pending_recheck: Option<String>,
     sign_in: Option<SignIn>,
     sign_in_state: Option<SignInState>,
     /// What to say when the keychain doesn't keep sign-ins ([`account::no_keychain`]).
@@ -551,6 +565,10 @@ struct Launcher {
     pre_launch_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Play was pressed on a version not prepared yet: it starts once this preparation ends well.
     play_when_prepared: Option<(String, String)>,
+    /// The version the launcher prepared again on its own after the game refused its resources.
+    /// Another such crash of it shows the crash notice with "Prepare again" instead, so a
+    /// preparation that can't help never loops.
+    auto_prepared: Option<String>,
     /// Join a friend: the code typed on the Play page, and the one the game
     /// starting now joins.
     friend_code: line_edit::LineEdit,
@@ -595,7 +613,7 @@ struct Launcher {
     install_started: Option<Instant>,
     prepare_started: Option<Instant>,
     /// The version the preparation under way is for: its end checks that one is ready.
-    prepare_tag: Option<String>,
+    prepare_job: Option<backend::prepare_job::Preparation>,
     /// The download under way as first seen (when, files done), for the time left.
     download_seen: Option<(Instant, usize)>,
     /// The tab open under Home's hero (`home_tabs.rs`).
@@ -619,6 +637,14 @@ struct Launcher {
     /// Modrinth projects' icon URLs (`instance_mods.rs`).
     project_icons: instance_mods::ProjectIcons,
     play_pressed: Option<Instant>,
+    /// When the game's process was spawned, until its first frame (`launcher.play.spawn_to_frame_ms`).
+    play_spawned: Option<Instant>,
+    /// A Play stopped the registry update: it runs again once the game exits.
+    registry_after_exit: bool,
+    /// The wall clock at the last message drain: a jump says the computer slept.
+    drained_at: std::time::SystemTime,
+    /// The last check whether a token is due for its renewal ahead of time.
+    renew_checked: Option<Instant>,
     /// The step the start in progress said last (`play_step`).
     play_step: play_step::PlayStep,
     /// `horizon-launcher benchmark` started this window to measure it.
@@ -691,9 +717,12 @@ struct Launcher {
 
 actions!(horizon_launcher, [Quit, CloseWindow]);
 
-/// What closing the last window does: stop the servers this launcher started, send the telemetry,
-/// exit. A game that is running keeps running. Cmd+Q goes through here too.
+/// What closing the last window does: stop a start whose game isn't running yet and the servers
+/// this launcher started, send the telemetry, exit. A game that is running keeps running. Cmd+Q
+/// goes through here too.
 fn shut_down(cx: &mut App) {
+    play_step::stop_on_quit();
+    backend::prepare_job::stop_on_quit();
     servers_page::stop_on_quit();
     telemetry::send_before_exit();
     // A downloaded launcher update goes in once this process has exited; the game keeps running.

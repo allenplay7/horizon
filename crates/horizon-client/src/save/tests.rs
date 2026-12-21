@@ -1695,6 +1695,13 @@ fn a_tall_level_saves_and_loads_its_whole_height() {
         panic!("no WORLD_SURFACE");
     };
     assert_eq!(surface[0] & 0xfff, 2065);
+    assert_eq!(number(saved.tag.get("DataVersion")), Some(5141));
+    assert!(saved.tag.get("status").is_some() && saved.tag.get("Status").is_none());
+    assert!(
+        sections
+            .iter()
+            .all(|s| s.get("biomes").is_some() && s.get("noise_biomes").is_none())
+    );
     let back = decode_with(
         &saved,
         assets.registry,
@@ -1912,7 +1919,7 @@ fn saved_far_surface_reads_builds_and_water_without_gameplay_chunks() {
     let mut cave_light = Box::new([0x03; 4096]);
     cave_light[crate::chunk::index(12, 125, 11)] = 0xa7;
     Arc::make_mut(&mut chunk.sections[((121 - MIN_Y) >> 4) as usize]).light =
-        Light::Full(cave_light);
+        Light::full(&cave_light);
     chunk.set(7, 90, 9, sand.0);
     chunk.set(7, 98, 9, leaves.0);
     let forest = biomes.id("minecraft:forest");
@@ -2009,7 +2016,7 @@ fn saved_far_surface_reads_builds_and_water_without_gameplay_chunks() {
     let mut proto = encode(&chunk, assets.registry, &biomes);
     put(
         &mut proto.tag,
-        "Status",
+        "status",
         string(ChunkStatus::Terrain.name()),
     );
     put(&mut proto.tag, "xPos", Tag::Int(-3));
@@ -2455,14 +2462,14 @@ fn older_worlds_are_upgraded_on_opening() {
         super::write_dat(&dir.join("level.dat"), level(old)).unwrap();
         assert!(super::needs_world_upgrade(&dir));
         super::upgrade_older_world(&dir).unwrap();
-        assert_eq!(version(&dir), Some(i64::from(super::DATA_VERSION)));
+        assert_eq!(version(&dir), Some(i64::from(super::WORLD_DATA_VERSION)));
         assert!(!super::needs_world_upgrade(&dir));
     }
     // 1.21.1: upgraded to the current version.
     super::write_dat(&dir.join("level.dat"), level(3955)).unwrap();
     assert!(super::needs_world_upgrade(&dir));
     super::upgrade_older_world(&dir).unwrap();
-    assert_eq!(version(&dir), Some(i64::from(super::DATA_VERSION)));
+    assert_eq!(version(&dir), Some(i64::from(super::WORLD_DATA_VERSION)));
     assert!(!super::needs_world_upgrade(&dir));
     super::upgrade_older_world(&dir).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -2519,6 +2526,35 @@ fn a_stamped_world_with_an_old_statistics_file_needs_the_upgrade() {
     std::fs::write(&stats, format!(r#"{{"DataVersion":{current}}}"#)).unwrap();
     assert!(!needs_world_upgrade(&dir));
     let _ = std::fs::remove_dir_all(&dir);
+}
+#[test]
+fn a_5023_world_is_upgraded_to_26_4_1_on_opening() {
+    assert_eq!(super::WORLD_DATA_VERSION, 5141);
+    assert_upgraded_on_opening(5023);
+}
+/// A 26.4 world (5136) is one data version step behind 26.4.1 and is converted on opening too.
+#[test]
+fn a_5136_world_is_upgraded_to_26_4_1_on_opening() {
+    assert_upgraded_on_opening(5136);
+}
+fn assert_upgraded_on_opening(from: i32) {
+    let dir = tempfile::tempdir().unwrap();
+    let level = |v: i32| {
+        Tag::compound([(
+            "Data",
+            Tag::compound([
+                ("DataVersion", Tag::Int(v)),
+                ("Version", Tag::compound([("Id", Tag::Int(v))])),
+            ]),
+        )])
+    };
+    super::write_dat(&dir.path().join("level.dat"), level(from)).unwrap();
+    assert!(super::needs_world_upgrade(dir.path()));
+    super::upgrade_older_world(dir.path()).unwrap();
+    let after = super::read_dat(&dir.path().join("level.dat"))
+        .and_then(|r| super::number(r.get("Data")?.get("DataVersion")));
+    assert_eq!(after, Some(i64::from(super::WORLD_DATA_VERSION)));
+    assert!(!super::needs_world_upgrade(dir.path()));
 }
 #[test]
 fn region_files_kept_open_stay_under_vanillas_cache_size() {
@@ -2627,6 +2663,8 @@ fn a_late_border_proto_cannot_replace_a_finished_chunk_until_deleted() {
         decorated: true,
         block_entities: Vec::new(),
         entities: Vec::new(),
+        noise_biomes: None,
+        retrogen: None,
     };
     let full = Arc::new(Chunk::empty(-1, -33));
     save.save_later(&[full], assets.registry, &biomes).unwrap();
@@ -2768,6 +2806,78 @@ fn a_failed_entity_read_preserves_the_stored_record_while_terrain_and_neighbours
 }
 
 #[test]
+fn a_column_barrier_waits_for_its_replacement_and_ignores_other_columns() {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(dir.path().to_path_buf(), LevelShape::OVERWORLD);
+    let old = save
+        .register(Folder::Entities, vec![((0, 0), Record::Delete)], Vec::new())
+        .unwrap();
+    let (entered, blocked) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let pause: PersistCallback = Box::new(move || {
+        entered.send(()).unwrap();
+        resume.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    save.queue_fenced_with_poi_and_callbacks(
+        Folder::Entities,
+        vec![((1, 0), Record::Delete, Some(pause))],
+        Vec::new(),
+        false,
+        None,
+    )
+    .unwrap();
+    blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+    let entity = Tag::compound([("version", Tag::Int(7))]);
+    save.save_entities_later(vec![((0, 0), vec![entity.clone()])])
+        .unwrap();
+    save.submit(old).unwrap();
+    std::thread::scope(|scope| {
+        let (done, finished) = mpsc::channel();
+        let writer = &save;
+        scope.spawn(move || {
+            writer
+                .save_entities_for_census(Vec::new(), &HashSet::from([(2, 0)]), None)
+                .unwrap();
+            done.send(false).unwrap();
+            writer.flush_columns(&[(2, 0), (0, 0)]).unwrap();
+            done.send(true).unwrap();
+        });
+        assert!(!finished.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert!(finished.recv_timeout(Duration::from_millis(50)).is_err());
+        let earlier = save
+            .register(Folder::Entities, vec![((2, 0), Record::Delete)], Vec::new())
+            .unwrap();
+        release.send(()).unwrap();
+        save.flush_columns(&[(0, 0)]).unwrap();
+        assert!(finished.recv_timeout(Duration::from_millis(50)).is_err());
+        save.submit(earlier).unwrap();
+        assert!(finished.recv_timeout(Duration::from_secs(2)).unwrap());
+    });
+    let reopened = SaveDir::new(dir.path().to_path_buf(), LevelShape::OVERWORLD);
+    assert_eq!(reopened.load_entities(0, 0), vec![entity]);
+}
+
+#[test]
+fn entity_census_reports_its_rejected_submission() {
+    use super::*;
+    let dir = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(dir.path().to_path_buf(), LevelShape::OVERWORLD);
+    let invalid = Tag::compound([("invalid", Tag::End)]);
+    let error = save
+        .save_entities_for_census(
+            vec![((3, 4), vec![invalid])],
+            &HashSet::from([(3, 4)]),
+            None,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("entities record 3,4"), "{error}");
+}
+
+#[test]
 fn failed_async_writes_are_readable_and_never_reported_durable() {
     let dir = std::env::temp_dir().join(format!("horizon-save-failure-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2778,6 +2888,7 @@ fn failed_async_writes_are_readable_and_never_reported_durable() {
     let entity = Tag::compound([("version", Tag::Int(3))]);
     save.save_entities_later(vec![((0, 0), vec![entity.clone()])])
         .unwrap();
+    assert!(save.flush_columns(&[(0, 0)]).is_err());
     assert!(save.flush().is_err());
     assert!(save.writes_finished().is_err());
     assert_eq!(save.load_entities(0, 0), vec![entity]);
@@ -3001,10 +3112,10 @@ fn campfire_block_entity_round_trips() {
     let update = crate::lan::chunks::entity_tag(&campfire, false).expect("update tag");
     assert!(update.get("Items").is_some() && update.get("CookingTimes").is_none());
 }
-/// `LecternBlockEntity.loadAdditional`: `Page` is clamped to
-/// `0..getPageCount(book) - 1`, so a stored page outside the book loads as
-/// the first or last page the block holds. A bookless lectern counts no
-/// pages and loads page -1.
+/// `LecternBlockEntity.loadAdditional`: `Page` goes through
+/// `getPageInRange` (`Math.clamp(Page, 0, Math.max(pageCount - 1, 0))`), so
+/// a stored page outside the book loads as the first or last page the block
+/// holds. A bookless lectern counts no pages and loads page 0.
 #[test]
 fn a_lecterns_page_loads_within_its_book() {
     let page_of = |tag: &str| {
@@ -3037,10 +3148,10 @@ fn a_lecterns_page_loads_within_its_book() {
         )),
         0
     );
-    // No book counts no pages, so any page loads as -1, as vanilla's.
+    // No book counts no pages, so any page loads as 0, as vanilla's.
     assert_eq!(
         page_of(r#"{id:"minecraft:lectern",x:1,y:64,z:2,Page:4}"#),
-        -1
+        0
     );
     // A page already inside the book is kept, and saved back as it is.
     let tag = format!(
@@ -3115,14 +3226,14 @@ fn a_loaded_lecterns_page_saves_clamped() {
     let full = full_block_entity_data(pos, &entity, "minecraft:lectern", Some(&source), None, None);
     assert_eq!(number(full.get("Page")), Some(1));
     // A loaded pageless book counts 0 pages, so `loadAdditional`'s clamp loads
-    // page -1 and the save writes -1; a freshly placed pageless book starts at
-    // page 0 (`setBook`) and saves 0. The encode writes the field as it stands.
+    // page 0 and the save writes 0, like a freshly placed pageless book
+    // (`setBook` starts at page 0). The encode writes the field as it stands.
     let pageless = r#"{id:"minecraft:lectern",x:1,y:64,z:2,Page:3,Book:{id:"minecraft:writable_book",count:1}}"#;
-    assert_eq!(saved_page(pageless, None), Some(-1));
+    assert_eq!(saved_page(pageless, None), Some(0));
     let source = horizon_core::nbt::parse_snbt(pageless).unwrap().0;
     let (pos, entity) = decode_block_entity(&source).expect("lectern");
     let encoded = block_entity_encode::encode(pos, &entity, "minecraft:lectern");
-    assert_eq!(number(encoded.get("Page")), Some(-1));
+    assert_eq!(number(encoded.get("Page")), Some(0));
     let crate::containers::BlockEntity::Lectern(mut l) = entity else {
         panic!("not a lectern");
     };
@@ -3882,8 +3993,10 @@ fn a_mods_fluid_ticks_are_saved_by_name() {
         },
     });
     let fluid = fluid.unwrap();
+    // Scheduled fluid ticks carry the fluid's unified type id (26.4 has one registry
+    // entry per fluid), so a flowing kind's tick saves and loads as its fluid.
     let tick = |kind: FluidKind| SavedTick {
-        kind: horizon_core::ticks::TickTypeId(kind.tick_id()),
+        kind: horizon_core::ticks::TickTypeId(kind.tick_type_id()),
         pos: BlockPos::new(1, 64, 2),
         delay: 3,
         priority: horizon_core::ticks::TickPriority::Normal,
@@ -3902,9 +4015,9 @@ fn a_mods_fluid_ticks_are_saved_by_name() {
     assert_eq!(
         names,
         [
-            "savetest:flowing_oil",
             "savetest:oil",
-            "minecraft:flowing_water",
+            "savetest:oil",
+            "minecraft:water",
             "minecraft:lava"
         ]
     );
@@ -4133,7 +4246,7 @@ fn light_nibbles_use_vanilla_order() {
     let mut a = Box::new([0u8; 4096]);
     a[0] = 0xF3; // sky 15, block 3 at x=0
     a[1] = 0x52; // sky 5, block 2 at x=1
-    let light = Light::Full(a);
+    let light = Light::full(&a);
     assert_eq!(nibbles(&light, false)[0], 0x23);
     assert_eq!(nibbles(&light, true)[0], 0x5F);
 }
@@ -4234,7 +4347,7 @@ fn saved_light_matches_reference_for_layers_and_metadata() {
         for sky_light in [false, true] {
             let mut expected = Chunk::empty(-3, 5);
             let s = Arc::make_mut(&mut expected.sections[0]);
-            s.light = Light::Full(Box::new([0xab; 4096]));
+            s.light = Light::full(&[0xab; 4096]);
             s.blocks.set(0, 1);
             s.blocks.set(0, 0);
             s.biomes.set(0, 1);
@@ -4353,9 +4466,10 @@ fn a_varying_sky_layer_is_adopted_without_expansion() {
     for i in 0..4096 {
         assert_eq!(chunk.sections[7].light(i), expected.sections[7].light(i));
     }
-    let Light::Sky(layer, 0) = &chunk.sections[7].light else {
+    let Light::Sky(rows, 0) = &chunk.sections[7].light else {
         panic!("varying sky with no block light is Light::Sky(_, 0)");
     };
+    let layer = rows.to_layer();
     assert_eq!(
         &layer[..],
         &saved[..],
@@ -5660,7 +5774,7 @@ fn a_failed_record_leaves_the_written_chunks_with_their_poi() {
     let save = SaveDir::new(dir.clone(), LevelShape::OVERWORLD);
     let chunk_tag = |(x, z): (i32, i32), extra: Option<Tag>| {
         let mut fields = vec![
-            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
             ("xPos", Tag::Int(x)),
             ("zPos", Tag::Int(z)),
             ("yPos", Tag::Int(0)),
@@ -5678,37 +5792,22 @@ fn a_failed_record_leaves_the_written_chunks_with_their_poi() {
         deep = Tag::compound([("nested", deep)]);
     }
     let (good, bad, other) = ((3, 5), (4, 5), (5, 5));
-    let records = vec![
-        (good, Some(chunk_tag(good, None))),
-        (bad, Some(chunk_tag(bad, Some(deep)))),
-        (other, Some(chunk_tag(other, None))),
-    ];
-    let mut poi_for = Vec::new();
+    let records = [(good, None), (bad, Some(deep)), (other, None)]
+        .into_iter()
+        .map(|(key, extra)| (key, Record::Tag(Arc::new(chunk_tag(key, extra)))))
+        .collect();
+    let poi = Record::Tag(Arc::new(NamedTag {
+        name: "".into(),
+        tag: Tag::compound([
+            ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
+            ("Sections", Tag::Compound(Default::default())),
+        ]),
+    }));
     let error = save
-        .write_chunks_and_poi(records, |keys| {
-            poi_for = keys.to_vec();
-            let poi = keys
-                .iter()
-                .map(|&(x, z)| {
-                    let tag = Tag::compound([
-                        ("DataVersion", Tag::Int(DATA_VERSION)),
-                        ("Sections", Tag::Compound(Default::default())),
-                    ]);
-                    (
-                        (x, z),
-                        Some(NamedTag {
-                            name: "".into(),
-                            tag,
-                        }),
-                    )
-                })
-                .collect();
-            save.write_records("poi", poi, true)
-        })
+        .queue_with_poi(Folder::Region, records, vec![poi; 3], true)
         .unwrap_err()
         .to_string();
     assert!(error.contains("4,5"), "{error}");
-    assert_eq!(poi_for, [good, other]);
     // The writer keeps only the snapshot of the chunk it could not write.
     let pending: Vec<_> = save.pending.lock().unwrap().keys().copied().collect();
     assert_eq!(pending, [(Folder::Region, bad.0, bad.1)]);
@@ -5763,7 +5862,7 @@ fn older_records_of_a_current_world_upgrade_as_they_are_read() {
     let chunk = save.raw_chunk(0, 0).expect("the chunk reads");
     assert_eq!(
         number(chunk.tag.get("DataVersion")),
-        Some(i64::from(DATA_VERSION))
+        Some(i64::from(WORLD_DATA_VERSION))
     );
     let Some(Tag::List(sections)) = chunk.tag.get("sections") else {
         panic!("no sections: {:?}", chunk.tag);
@@ -5853,7 +5952,7 @@ fn old_chunks_are_found_in_the_saved_records_and_old_poi_upgrade() {
     let current = Record::Tag(Arc::new(NamedTag {
         name: "".into(),
         tag: Tag::compound([
-            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("DataVersion", Tag::Int(WORLD_DATA_VERSION)),
             ("xPos", Tag::Int(1)),
             ("zPos", Tag::Int(0)),
             ("yPos", Tag::Int(0)),
@@ -5891,7 +5990,7 @@ fn old_chunks_are_found_in_the_saved_records_and_old_poi_upgrade() {
     assert!(poi.tag.get("Sections").and_then(|s| s.get("0")).is_some());
     assert_eq!(
         number(poi.tag.get("DataVersion")),
-        Some(i64::from(DATA_VERSION))
+        Some(i64::from(WORLD_DATA_VERSION))
     );
     let _ = std::fs::remove_dir_all(&world);
 }
@@ -6083,14 +6182,14 @@ fn far_terrain_reads_and_keeps_bobby_chunks() {
     let region = bobby.join("r.-1.0.mca");
     let mut file = RegionFile::open_writable(&region, true).unwrap();
     let record = ChunkRecord::from_nbt(
-        &chunk(DATA_VERSION),
+        &chunk(WORLD_DATA_VERSION),
         Compression::Zlib,
         0,
         Limits::default(),
     );
     file.write(ChunkPos::new(-2, 5), &record.unwrap()).unwrap();
     let record = ChunkRecord::from_nbt(
-        &chunk(DATA_VERSION - 1),
+        &chunk(WORLD_DATA_VERSION - 1),
         Compression::Zlib,
         0,
         Limits::default(),
@@ -6432,7 +6531,7 @@ fn the_owners_older_player_file_is_upgraded_as_it_is_read() {
         Tag::compound([(
             "Data",
             Tag::compound([
-                ("DataVersion", Tag::Int(super::DATA_VERSION)),
+                ("DataVersion", Tag::Int(super::WORLD_DATA_VERSION)),
                 ("version", Tag::Int(19133)),
                 ("singleplayer_uuid", Tag::IntArray(uuid.to_vec())),
             ]),
@@ -6485,7 +6584,11 @@ fn an_older_saved_data_file_is_upgraded_as_it_is_read() {
     // Already current: the version gate leaves a known type's file as it is,
     // old field names and all.
     let mut current = old.clone();
-    super::put(&mut current, "DataVersion", Tag::Int(super::DATA_VERSION));
+    super::put(
+        &mut current,
+        "DataVersion",
+        Tag::Int(super::WORLD_DATA_VERSION),
+    );
     let current_file = dir.join("data/minecraft/maps/1.dat");
     super::write_dat(&current_file, current.clone()).unwrap();
     assert_eq!(super::read_saved_dat(&current_file), Some(current));
@@ -6495,7 +6598,7 @@ fn an_older_saved_data_file_is_upgraded_as_it_is_read() {
     super::write_dat(&storage, old.clone()).unwrap();
     assert_eq!(
         super::read_saved_dat(&storage).and_then(|t| t.get("DataVersion").cloned()),
-        Some(Tag::Int(super::DATA_VERSION))
+        Some(Tag::Int(super::WORLD_DATA_VERSION))
     );
 }
 
@@ -6507,6 +6610,216 @@ fn a_failed_upgrade_leaves_the_tag_as_read() {
     let before = tag.clone();
     super::upgrade_tag(&mut tag, -1, "player file", |_| panic!("fix failed"));
     assert_eq!(tag, before);
+}
+
+#[test]
+fn an_empty_entity_save_erases_only_records_a_read_or_save_put_there() {
+    use super::*;
+    let dir = tempfile::tempdir().unwrap();
+    let save = SaveDir::new(dir.path().to_path_buf(), LevelShape::OVERWORLD);
+    // Nothing was ever written for (0, 0): the empty batch changes nothing, and no region
+    // file is made for it.
+    save.save_entities(vec![((0, 0), vec![])]).unwrap();
+    save.flush().unwrap();
+    assert!(!save.region_path("entities", 0, 0).exists());
+    // A record saved for (1, 0), read back by another folder, is erased by a later empty
+    // save of the folder that read it.
+    let entity = Tag::compound([("version", Tag::Int(1))]);
+    save.save_entities(vec![((1, 0), vec![entity.clone()])])
+        .unwrap();
+    save.flush().unwrap();
+    let reopened = SaveDir::new(dir.path().to_path_buf(), LevelShape::OVERWORLD);
+    assert_eq!(reopened.load_entities(1, 0), vec![entity]);
+    reopened.save_entities(vec![((1, 0), vec![])]).unwrap();
+    reopened.flush().unwrap();
+    assert!(
+        SaveDir::new(dir.path().to_path_buf(), LevelShape::OVERWORLD)
+            .load_entities(1, 0)
+            .is_empty()
+    );
+}
+
+#[test]
+fn queued_world_metadata_writes_land_in_order_and_flush() {
+    use super::*;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("level.dat");
+    let tag = |n| Tag::compound([("n", Tag::Int(n))]);
+    let dat = |n| LevelDat {
+        path: path.clone(),
+        tag: tag(n),
+        atomic: false,
+        remove_after_write: None,
+    };
+    let mut writes = DatWrites::default();
+    writes.write(dat(1)).unwrap();
+    writes.write(dat(2)).unwrap();
+    writes.flush().unwrap();
+    assert_eq!(super::read_dat(&path), Some(tag(2)));
+}
+
+#[test]
+fn failed_world_metadata_write_stays_failed_until_a_later_write_succeeds() {
+    use super::*;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("level.dat");
+    let blocker = dir.path().join("level.dat_new");
+    std::fs::create_dir(&blocker).unwrap();
+    let tag = |n| Tag::compound([("n", Tag::Int(n))]);
+    let dat = |n| LevelDat {
+        path: path.clone(),
+        tag: tag(n),
+        atomic: false,
+        remove_after_write: None,
+    };
+    let mut writes = DatWrites::default();
+    writes.write(dat(1)).unwrap();
+    assert!(writes.flush().is_err());
+    // Polling again must keep reporting the failure rather than succeeding as idle.
+    assert!(writes.writes_finished().is_err());
+    assert!(writes.writes_finished().is_err());
+    assert!(writes.flush().is_err());
+
+    std::fs::remove_dir(&blocker).unwrap();
+    writes.write(dat(2)).unwrap();
+    writes.flush().unwrap();
+    assert!(writes.writes_finished().unwrap());
+    assert_eq!(super::read_dat(&path), Some(tag(2)));
+}
+
+#[test]
+fn level_dat_remove_after_write_keeps_legacy_file_on_failure_and_drops_on_success() {
+    use super::*;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("level.dat");
+    let legacy = dir.path().join("datapacks.json");
+    std::fs::write(&legacy, b"{\"enabled\":[\"vanilla\"]}").unwrap();
+    let blocker = dir.path().join("level.dat_new");
+    std::fs::create_dir(&blocker).unwrap();
+    let dat = |n| {
+        LevelDat {
+            path: path.clone(),
+            tag: Tag::compound([("n", Tag::Int(n))]),
+            atomic: false,
+            remove_after_write: None,
+        }
+        .remove_after_write(legacy.clone())
+    };
+
+    let mut writes = DatWrites::default();
+    writes.write(dat(1)).unwrap();
+    assert!(writes.flush().is_err());
+    assert!(
+        legacy.exists(),
+        "legacy pack selection must stay on disk when the queued level.dat write fails"
+    );
+
+    std::fs::remove_dir(&blocker).unwrap();
+    writes.write(dat(2)).unwrap();
+    writes.flush().unwrap();
+    assert!(
+        !legacy.exists(),
+        "legacy pack selection must be removed once the queued level.dat write succeeds"
+    );
+    assert_eq!(
+        super::read_dat(&path),
+        Some(Tag::compound([("n", Tag::Int(2))]))
+    );
+}
+
+#[test]
+fn failed_entity_erase_stays_eligible_for_retry_until_persisted() {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct FailFirstDeleteBackend {
+        fail_delete: AtomicBool,
+        delete_attempts: AtomicUsize,
+        stored: Mutex<HashMap<(i32, i32), NamedTag>>,
+    }
+    impl Backend for FailFirstDeleteBackend {
+        fn load_chunk(
+            &self,
+            _x: i32,
+            _z: i32,
+            _context: &BackendContext<'_>,
+        ) -> Result<Option<BackendChunk>> {
+            Ok(None)
+        }
+        fn read_tag(&self, folder: &str, x: i32, z: i32) -> Result<Option<NamedTag>> {
+            if folder != "entities" {
+                return Ok(None);
+            }
+            Ok(self.stored.lock().unwrap().get(&(x, z)).cloned())
+        }
+        fn write_batch(
+            &self,
+            folder: &str,
+            records: &[((i32, i32), BackendRecord<'_>)],
+            _reject: &mut dyn FnMut((i32, i32), &std::io::Error),
+        ) -> Result<()> {
+            if folder != "entities" {
+                return Ok(());
+            }
+            let has_delete = records
+                .iter()
+                .any(|(_, r)| matches!(r, BackendRecord::Delete));
+            if has_delete {
+                self.delete_attempts.fetch_add(1, Ordering::SeqCst);
+                if self.fail_delete.swap(false, Ordering::SeqCst) {
+                    return Err("injected entity delete failure".into());
+                }
+            }
+            let mut stored = self.stored.lock().unwrap();
+            for (key, record) in records {
+                match record {
+                    BackendRecord::Tag(tag) => {
+                        stored.insert(*key, (*tag).clone());
+                    }
+                    BackendRecord::Delete => {
+                        stored.remove(key);
+                    }
+                    BackendRecord::Chunk(..) => {}
+                }
+            }
+            Ok(())
+        }
+        fn region_chunks(&self, _rx: i32, _rz: i32) -> Result<Vec<(i32, i32)>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(FailFirstDeleteBackend {
+        fail_delete: AtomicBool::new(true),
+        delete_attempts: AtomicUsize::new(0),
+        stored: Mutex::new(HashMap::new()),
+    });
+    let save = SaveDir::with_backend(
+        dir.path().to_path_buf(),
+        LevelShape::OVERWORLD,
+        backend.clone(),
+    );
+    let entity = Tag::compound([("id", Tag::String("minecraft:pig".into()))]);
+    save.save_entities(vec![((1, 0), vec![entity.clone()])])
+        .unwrap();
+    assert!(backend.stored.lock().unwrap().contains_key(&(1, 0)));
+
+    // First empty save fails to erase on disk: the record stays in the backend and the chunk
+    // must remain eligible for a subsequent erase retry.
+    assert!(save.save_entities(vec![((1, 0), vec![])]).is_err());
+    assert_eq!(backend.delete_attempts.load(Ordering::SeqCst), 1);
+    assert!(backend.stored.lock().unwrap().contains_key(&(1, 0)));
+
+    // Second empty save retries the erase (flush still reports the latched earlier error,
+    // which is SaveDir's invariant) and removes the stored record from disk.
+    let _ = save.save_entities(vec![((1, 0), vec![])]);
+    assert_eq!(backend.delete_attempts.load(Ordering::SeqCst), 2);
+    assert!(!backend.stored.lock().unwrap().contains_key(&(1, 0)));
+
+    // Once the delete persisted, a third empty save skips the chunk without issuing another delete.
+    let _ = save.save_entities(vec![((1, 0), vec![])]);
+    assert_eq!(backend.delete_attempts.load(Ordering::SeqCst), 2);
 }
 
 /// `try_load_entities` distinguishes a genuinely absent record (`Ok(vec![])`) from a corrupt or
@@ -6580,4 +6893,49 @@ fn write_dat_fenced_aborts_before_rename_and_cleans_staged_file() {
         !tmp.path().join("ender_dragon_fight.dat_new").exists(),
         "rejected fenced commit must remove its staged temporary file"
     );
+}
+
+#[test]
+fn saved_chunk_positions_reads_anvil_region_headers_across_positive_and_negative_regions() {
+    use horizon_core::nbt::Limits;
+    use horizon_world::{
+        compression::Compression,
+        region::{ChunkRecord, RegionFile},
+    };
+    use std::collections::BTreeSet;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let region_dir = tmp.path().join("region");
+    std::fs::create_dir_all(&region_dir).unwrap();
+
+    let expected = [
+        ChunkPos::new(0, 0),
+        ChunkPos::new(31, 31),
+        ChunkPos::new(-1, -1),
+        ChunkPos::new(-32, -17),
+        ChunkPos::new(33, -64),
+    ];
+    let tag = NamedTag {
+        name: "".into(),
+        tag: Tag::compound([("marker", Tag::Int(1))]),
+    };
+    let record = ChunkRecord::from_nbt(&tag, Compression::Zlib, 0, Limits::saved()).unwrap();
+    for &pos in &expected {
+        let rx = pos.x.div_euclid(32);
+        let rz = pos.z.div_euclid(32);
+        let mut file =
+            RegionFile::open_writable(region_dir.join(format!("r.{rx}.{rz}.mca")), true).unwrap();
+        file.write(pos, &record).unwrap();
+        file.sync().unwrap();
+    }
+
+    let save = SaveDir::new(tmp.path().to_path_buf(), LevelShape::OVERWORLD);
+    let got: BTreeSet<(i32, i32)> = save
+        .saved_chunk_positions()
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.x, p.z))
+        .collect();
+    let want: BTreeSet<(i32, i32)> = expected.into_iter().map(|p| (p.x, p.z)).collect();
+    assert_eq!(got, want);
 }

@@ -220,9 +220,11 @@ fn loading_overlay_style(&self, event: &mut LoadingOverlayStyleEvent<'_>) {
 }
 ```
 
-Colors are straight-alpha ARGB. The two logo sprites keep their original
-positions and UVs. `ChannelDeltas` subtracts RGB first, then adds RGB; each pass
-is scaled by the texel and the supplied alpha. `Tint` uses ordinary alpha
+Colors are straight-alpha ARGB. In Horizon builds the logo is Horizon's mark: two
+stems, their reflection, and a line across the screen, drawn as solid fills in
+fixed places. Builds without `horizon-extras` draw no logo on a black background.
+`ChannelDeltas` subtracts RGB first, then adds RGB; each pass is scaled by the
+logo's own color and alpha and by the supplied alpha. `Tint` uses ordinary alpha
 blending, `Hidden` omits the logo, and `Original` leaves it unchanged.
 
 From an in-game settings callback, call `host.preview_loading_overlay(ms)` to
@@ -230,6 +232,35 @@ show the same overlay with synthetic progress. It returns `false` when a preview
 cannot start, for example when a real reload is underway. Its lifetime is
 bounded; Escape or the controller's Back action dismisses it and returns to the
 underlying settings screen. A preview does not reload resources or save settings.
+
+## Drawing over the crosshair
+
+Use `gui_layer_post` with `event.layer == "minecraft:crosshair"` to draw above vanilla's crosshair
+sprite and attack indicator. The event's `DrawContext` uses GUI pixels. The hook runs whenever the
+crosshair layer is dispatched, including when a mod cancels `gui_layer_pre` and the vanilla layer is
+skipped. Keep the same first-person, spectator and debug-crosshair gates as the indicator you are
+adding. `ClientHost::crosshair_living()` is `true` when vanilla sees an alive
+living target inside the current main-hand attack reach. `ClientHost::local_attack_strength_scale(0.0)`
+reads the predicted main-hand charge used by the HUD.
+
+```rust,ignore
+fn gui_layer_post(
+    &self,
+    host: &dyn ClientHost,
+    event: &mut GuiLayerPostEvent<'_>,
+) {
+    if event.layer != "minecraft:crosshair" || !host.crosshair_living() {
+        return;
+    }
+    let [w, h] = event.draw.size();
+    let [cx, cy] = [((w - 15.0) / 2.0).floor() + 7.0, ((h - 15.0) / 2.0).floor() + 7.0];
+    event.draw.fill([cx - 3.0, cy - 3.0, 2.0, 1.0], 0xFFFFFFFF);
+}
+```
+
+Use `gui_layer_pre` when the vanilla crosshair itself must be hidden or replaced. The existing
+`gui_layer_post` surface also fires for a mod layer placed around the vanilla crosshair, so another
+mod can wrap that layer in the same way.
 
 ## Which contextual bar is up
 

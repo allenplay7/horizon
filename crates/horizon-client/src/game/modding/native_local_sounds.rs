@@ -397,6 +397,29 @@ impl Game<'_> {
         self.audio
             .open_mod_audio_stream(owner, spec, initial_entity_pos)
     }
+    /// For a client mod: microphone permission state. No platform capture backend
+    /// yet, so this reads Denied, matching the request result, and capture
+    /// refuses until the Android RECORD_AUDIO flow and desktop device capture land.
+    pub(super) fn microphone_permission(&self) -> mod_api::MicrophonePermission {
+        mod_api::MicrophonePermission::Denied
+    }
+    /// For a client mod: request microphone permission. Refused as Denied until
+    /// the platform permission flow lands; never prompts silently.
+    pub(super) fn request_microphone_permission(&self) -> mod_api::MicrophonePermission {
+        mod_api::MicrophonePermission::Denied
+    }
+    /// For a client mod: open microphone capture. Refuses until a capture
+    /// backend exists; the API surface and refusal are the contract mods build on.
+    pub(super) fn open_microphone_capture(
+        &self,
+        spec: &mod_api::CaptureSpec,
+    ) -> Result<mod_api::MicrophoneRef, mod_api::CaptureRefusal> {
+        spec.validate()
+            .map_err(mod_api::CaptureRefusal::InvalidSpec)?;
+        Err(mod_api::CaptureRefusal::PermissionDenied(
+            mod_api::MicrophonePermission::Denied,
+        ))
+    }
     /// For a client mod: the output device the options ask for (`Options.soundDevice`), empty
     /// for the system's default. The sound plays on the default when that one can't be opened.
     /// Changing it keeps every mod sound playing, with its handle. Empty on a server.
@@ -596,6 +619,50 @@ mod tests {
             assert!(!game.sound_source_paused(SoundSource::Music));
             assert!(!game.sound_source_stop(SoundSource::Music));
         });
+    }
+
+    #[test]
+    fn play_local_sound_validates_sound_effects() {
+        use crate::game::native_hooks::local_sound_ok;
+        use mod_api::{SoundEffects, SoundPlay, SoundSource};
+        let at = || SoundPlay::at("ironfall:boom", SoundSource::Hostile, [0.5, 64.0, 0.5]);
+        assert!(local_sound_ok(
+            &at().with_effects(SoundEffects {
+                lowpass: 800.0,
+                highpass: 100.0,
+                room: 0.4,
+                ..SoundEffects::NONE
+            }),
+            0
+        ));
+        for bad in [
+            SoundEffects {
+                gain: -0.1,
+                ..SoundEffects::NONE
+            },
+            SoundEffects {
+                direct: 1.5,
+                ..SoundEffects::NONE
+            },
+            SoundEffects {
+                lowpass: 19.0,
+                ..SoundEffects::NONE
+            },
+            SoundEffects {
+                highpass: f32::NAN,
+                ..SoundEffects::NONE
+            },
+            SoundEffects {
+                room: f32::INFINITY,
+                ..SoundEffects::NONE
+            },
+            SoundEffects {
+                reverb_lowpass: f32::NEG_INFINITY,
+                ..SoundEffects::NONE
+            },
+        ] {
+            assert!(!local_sound_ok(&at().with_effects(bad), 0));
+        }
     }
 
     /// Client mods can scale a sound source's live volume without touching the player's

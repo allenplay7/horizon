@@ -183,8 +183,14 @@ pub struct Refused {
 pub struct Capabilities {
     /// It draws a shadow map from the engine's shadow lists ([`ShadowView`]).
     pub shadow: bool,
+    /// Entities cast into that shadow map (`[shadow] entities_option`): they then draw no
+    /// round shadow of vanilla's.
+    pub entity_shadow: bool,
     /// It reads the water mirror, which needs the frame's `water_plane`.
     pub reflection: bool,
+    /// It draws the water mirror at full world resolution (`[reflection] scale = 1`); else half
+    /// resolution, its longer side at most 1920.
+    pub reflection_full: bool,
     /// It takes the near solid quads of the visibility walk's sections for a displaced grid.
     pub displacement: bool,
     /// Its terrain draws with layers of its own.
@@ -351,6 +357,26 @@ pub struct ShadowLists<'a> {
     pub entity_quads: u32,
     pub shadow_only_quads: u32,
     pub outline_base: u32,
+    /// The retained block entities' sections (the block-entity GPU cache), which draw apart
+    /// from `entity_vertices`.
+    pub static_entities: StaticEntityLists<'a>,
+}
+
+/// The retained block entities' sections, as the renderer draws them for the camera
+/// (`static_entity_pipeline`): group 1 places them, each section's origin is its instance.
+pub struct StaticEntityLists<'a> {
+    pub group: &'a wgpu::BindGroup,
+    /// Quad indices for the largest of `sections`.
+    pub indices: &'a wgpu::Buffer,
+    pub sections: Vec<StaticEntitySection<'a>>,
+}
+
+/// One retained block-entity section: its vertices, its origin (one `[i32; 3]` instance) and
+/// its quads.
+pub struct StaticEntitySection<'a> {
+    pub vertices: &'a wgpu::Buffer,
+    pub origin: &'a wgpu::Buffer,
+    pub quads: u32,
 }
 
 /// What the renderer hands the pack for its sky's pass of its own (`ExternalPipeline::draw_sky_pass`).
@@ -388,6 +414,9 @@ pub struct TerrainLayers<'a> {
     pub depth: Option<SolidDepth<'a>>,
     /// The solid layers' second target, which they write beside the world's colour.
     pub surface: Option<&'a wgpu::TextureView>,
+    /// `[material] surface_albedo = true`: the third target the solid layers write beside the
+    /// surface (their draws are single-sampled then).
+    pub albedo: Option<&'a wgpu::TextureView>,
     /// The layers read the world before translucent terrain: the renderer stops there for
     /// `ExternalPipeline::copy_opaque`.
     pub reads_opaque: bool,
@@ -458,6 +487,9 @@ pub struct EntityLayers<'a> {
     /// `[entity] surface = true`: the surface target both pipelines write beside the colour,
     /// the one the material stage's solid terrain writes.
     pub surface: Option<&'a wgpu::TextureView>,
+    /// `[entity] surface = true` with `[material] surface_albedo = true`: the albedo target both
+    /// pipelines write beside the surface.
+    pub albedo: Option<&'a wgpu::TextureView>,
     /// The stage names `EntityInput.entity_material`: both pipelines read the entity buffer's
     /// per-quad ids at `native_entity::QUADS_GROUP` (`EntityQuads`).
     pub materials: bool,
@@ -470,6 +502,7 @@ impl EntityLayers<'_> {
         Self {
             entities: self.colour,
             surface: None,
+            albedo: None,
             ..self
         }
     }
@@ -613,7 +646,7 @@ pub(super) fn shadow_box(view: &ShadowView) -> Frustum {
         planes[4] = Vec4::W;
         planes[5] = Vec4::W;
     }
-    Frustum { planes, warp: None }
+    Frustum::new(planes)
 }
 
 /// Where a section comes in the shadow pass's draw order, nearest the light first: a key that

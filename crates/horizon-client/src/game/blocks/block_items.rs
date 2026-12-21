@@ -161,7 +161,8 @@ impl Game<'_> {
     /// `pos`, if any, onto `stack` (`BlockItem.setBlockEntityData`, then
     /// `ItemStack.applyComponents(collectComponents())`).
     pub(super) fn add_block_data(&self, pos: [i32; 3], stack: &mut ItemStack) {
-        if let Some(saved) = self.saved_block_entity((pos[0], pos[1], pos[2])) {
+        if let Some(mut saved) = self.saved_block_entity((pos[0], pos[1], pos[2])) {
+            crate::game::api_values::merge_components(&mut saved, self.mod_entity_components(pos));
             apply_patch(stack, block_entity_item::pick(&saved));
         }
     }
@@ -475,6 +476,9 @@ impl Game<'_> {
             (&mut entity, self.world.block_entities.get(&key))
         {
             new.state_triggered = old.state_triggered;
+        }
+        if matches!(entity, BlockEntity::Mod(_)) {
+            self.take_loot_table(key, &placed, &mut entity);
         }
         self.load_block_name(key, &entity, &placed);
         self.world.set_block_entity_metadata(key, &placed);
@@ -1242,6 +1246,23 @@ mod styled_name_model_tests {
 
     #[test]
     #[ignore = "daily"]
+    fn provenance_rejected_unload_keeps_the_chunk_dirty() {
+        with_provenance_box(|game, _, _, _| {
+            let mut extra = horizon_client::save::ChunkExtras::default();
+            extra
+                .root
+                .insert("example:bad".into(), horizon_core::nbt::Tag::End);
+            Arc::make_mut(game.world.chunks.get_mut(&(0, 0)).unwrap()).saved =
+                Some(Arc::new(extra));
+            game.world.modified.insert((0, 0));
+            assert!(!game.save_departing_chunk_keys(&[(0, 0)]));
+            assert!(game.save.failed_chunk_writes().contains(&(0, 0)));
+            assert!(game.world.modified.contains(&(0, 0)));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn provenance_two_blasts_move_then_consume_the_shulker_shell() {
         use crate::game::explosion::{BlockInteraction, ExplosionSource};
         use horizon_core::provenance::{AlertKind, Pass};
@@ -1653,8 +1674,9 @@ mod styled_name_model_tests {
             );
 
             // Unloading an unmodified chunk publishes Pass::Unload without another Pass::Save.
+            assert!(game.save_departing_chunk_keys(&[(0, 0)]));
             let mut unloaded = vec![game.world.chunks.remove(&(0, 0)).unwrap()];
-            game.persist_unloaded_chunks(&mut unloaded);
+            game.persist_unloaded_chunks(&unloaded);
 
             // Reloading the chunk with its 24 diamonds must raise no false CountInflation.
             game.world.chunks.insert((0, 0), unloaded.pop().unwrap());
@@ -1665,8 +1687,9 @@ mod styled_name_model_tests {
             assert!(alerts.is_empty(), "unexpected alerts: {alerts:?}");
 
             // Genuine inflation (disk reloads 48 diamonds after sealing 24) must still alert.
+            assert!(game.save_departing_chunk_keys(&[(0, 0)]));
             let mut unloaded = vec![game.world.chunks.remove(&(0, 0)).unwrap()];
-            game.persist_unloaded_chunks(&mut unloaded);
+            game.persist_unloaded_chunks(&unloaded);
             game.world.chunks.insert((0, 0), unloaded.pop().unwrap());
             game.world
                 .block_entities
@@ -1740,11 +1763,12 @@ mod styled_name_model_tests {
             .unwrap();
             assert!(id.is_tracked() && game.world.block_stack_id((4, 64, 5)).same_id(id));
 
-            // Simulate `streaming.complete_commit` removing `(0, 0)` from `world.chunks` before
-            // `persist_unloaded_chunks` runs.
+            // Save departing chunks while `(0, 0)` is still resident in `world.chunks`, then
+            // remove it as `streaming.complete_commit` does before `persist_unloaded_chunks`.
             game.world.mark_dirty((0, 0));
+            assert!(game.save_departing_chunk_keys(&[(0, 0)]));
             let mut unloaded = vec![game.world.chunks.remove(&(0, 0)).unwrap()];
-            game.persist_unloaded_chunks(&mut unloaded);
+            game.persist_unloaded_chunks(&unloaded);
 
             // Re-inserting and loading the chunk must see the placed shulker as saved (no Resurrection).
             let chunk = unloaded.pop().unwrap();
@@ -1758,8 +1782,9 @@ mod styled_name_model_tests {
             // Genuine stale reload after the shulker was removed and saved must still raise Resurrection.
             game.world.clear_block_stack_id((4, 64, 5));
             game.world.mark_dirty((0, 0));
-            let mut empty_unload = vec![game.world.chunks.remove(&(0, 0)).unwrap()];
-            game.persist_unloaded_chunks(&mut empty_unload);
+            assert!(game.save_departing_chunk_keys(&[(0, 0)]));
+            let empty_unload = vec![game.world.chunks.remove(&(0, 0)).unwrap()];
+            game.persist_unloaded_chunks(&empty_unload);
             game.world.chunks.insert((0, 0), chunk);
             let stale = game.collect_chunk_provenance([(0, 0)]).unwrap();
             game.publish_provenance_census(Pass::Load, &stale);
@@ -1828,10 +1853,11 @@ mod styled_name_model_tests {
             ) -> horizon_client::Result<Option<horizon_core::nbt::NamedTag>> {
                 Ok(None)
             }
-            fn write(
+            fn write_batch(
                 &self,
                 folder: &str,
                 records: &[((i32, i32), BackendRecord<'_>)],
+                _reject: &mut dyn FnMut((i32, i32), &std::io::Error),
             ) -> horizon_client::Result<()> {
                 if folder != "region" || records.is_empty() {
                     return Ok(());

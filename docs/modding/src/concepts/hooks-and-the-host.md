@@ -25,7 +25,9 @@ A hook with no receiver gets no `Host`.
 
 ## Explosion membership
 
-`explosion_detonate` version 2 exposes mutable `blocks` and `entities` lists
+`explosion_detonate` version 3 gives listeners the priming player's UUID in
+`tnt_owner` for TNT with a known player owner. All other blasts pass `None`.
+The event exposes mutable `blocks` and `entities` lists
 before an explosion applies its effects. The initial entity query excludes the
 exploding source. Remove entries to spare them, or add live handles to make them
 eligible; additions still obey normal distance, exposure and immunity checks.
@@ -38,6 +40,17 @@ earlier separate passes, while frames and other decorations run last in storage
 order. Block positions are shuffled before destruction. An empty entity list
 spares direct entity effects, not indirect consequences of destroying support
 blocks. With no subscriber the game does not build a target list.
+
+## Server level lifetime
+
+Keep per-level state from `level_load` until `level_unload`. Once opened, the Overworld, Nether and
+End stay open until the server stops or the level is explicitly reset. When the last player leaves,
+unticketed chunks can unload, but a return does not fire another `level_load` or restart the level's
+random stream. Use `chunk_unload` to release per-chunk state.
+
+For level hooks and `LevelRef` random access, use this rule in place of the 300-tick limit in the
+hook notes: **only extra levels close for idleness**, never the Nether or End. For the difference
+between an idle close and an explicit unload, see [runtime levels](../how-to/world/runtime-levels.md).
 
 ## Saving and game events
 
@@ -155,6 +168,11 @@ pick its ground by tag as vanilla's plants do.
 
 ## Level hosts
 
+`Host` itself has the registry lookups that need no level: `block_state_id(name)`, `block_state_string(state)`,
+`block_state_default(block)`, and `block_state_nbt(state)` with `block_state_from_nbt(&nbt)`, which write and read a
+state's saved NBT (`Name` and `Properties`, or a chunk palette's `id`/`properties`, read tolerantly as vanilla's
+reader is: missing properties default and unknown ones are ignored).
+
 Level hooks use access-specific hosts rather than `Host`. `LevelHost` provides
 `block_state` through `LevelAccess::block_state`, client-side detection and
 `state_with_property`. `state_string(state)` serializes the full name and properties, or returns `None`
@@ -182,6 +200,8 @@ load or reload, and `ClientPacketReceived { integrated_server }` for a client's 
 integrated client, whose server already updated the shared static data. Installing client tags
 announces the bound defaults; it does not rebind those defaults.
 
+`LevelHost` also carries redstone signal reads (`try_signal`, `try_direct_signal`, `try_direct_signal_to`, `try_best_neighbor_signal`, `try_has_neighbor_signal`) and `collision_shape(pos)`. The existing `LevelTicksHost` signal methods keep their non-optional results. Each `try_` signal read returns `Option`: `Some` on hosts that carry the simulation's ticks (placement, survival, tick, and shape-update hooks) and `None` where the callback's level has no signal view. `collision_shape(pos)` returns the block-local collision boxes at `pos` (empty for no collision; `None` for unloaded positions or outside the build height, without loading a chunk).
+
 `LevelHost` has no random access: a draw from a read-only hook inside a level write would shift the level's random sequence away from vanilla's order. A hook that may draw is given a `LevelRandomHost`.
 `LevelRandomHost::with_random` draws from the level on the side running the hook.
 On the server it advances the same stream as `LevelRef::with_random`. On the client
@@ -193,7 +213,8 @@ same value when predicting movement.
 mod draws come in vanilla's order. Damage listeners (`living_incoming_damage`, `living_damage_pre`, `living_damage_post`) can call `level.hit()` on their `LevelRandomHost` to borrow a `HitHost` with read-only live views of the victim (`HitHost::victim`) and causing entity (`HitHost::causing`) as `LivingView`s, plus read-only access to their attachments via `view.holder()` (writes refuse with `AttachmentError::ReadOnlyHolder`). On wasm, `level.hit()` returns `None`: live bodies cannot cross the guest boundary. `LevelTicksHost` adds scheduling through
 `schedule_block_tick` and `schedule_fluid_tick`, while
 `LevelWriteHost` adds random access, `set_block`, `set_block_property`, `play_sound` and
-`send_particles` and `level_event` (`levelEvent`, queued in order with the write's own events).
+`send_particles` and `level_event` (`levelEvent`, queued in order with the write's own events)
+and `explode` (a queued `Level.explode`, going off when the write's events play).
 In a native `BlockPart::tick_block` callback, call `level.game_time()` on the
 `LevelWriteHost` passed to the callback. It returns `Some(tick)` in game ticks
 since the world started, using the same clock as the scheduler. It returns

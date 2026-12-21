@@ -118,7 +118,7 @@ impl Game<'_> {
             mob.extra.trade.get_or_insert_default().offers = state.session.offers.clone();
         }
         let title = self.merchant_display_name(&state);
-        if !self.guest_may_open(conn, "minecraft:merchant", None) {
+        if !self.guest_may_open(conn, "minecraft:merchant", None, false) {
             self.merchant_closed(&mut state);
             return;
         }
@@ -260,7 +260,7 @@ impl Game<'_> {
             items.extend((9..36).chain(0..9).map(|i| g.inventory[i].clone()));
             let carried = g.carried.clone();
             let net: Vec<_> = items.iter().map(|s| host.hub.stack(s)).collect();
-            let carried = host.hub.stack(&carried);
+            let carried_net = host.hub.stack(&carried);
             gm.state = (gm.state + 1) & 0x7FFF;
             host.hub.send_to(
                 conn,
@@ -268,9 +268,10 @@ impl Game<'_> {
                     container: gm.window,
                     state: gm.state,
                     items: net,
-                    carried,
+                    carried: carried_net,
                 }),
             );
+            host.hub.note_carried_sent(conn, &carried);
         }
     }
     /// Runs `op` on the guest's merchant menu (their inventory copied in and
@@ -420,7 +421,7 @@ impl Game<'_> {
             });
         }
         gm.merchant.session = session;
-        self.drop_guest_items(gi, dropped);
+        self.drop_guest_items_thrown(gi, dropped);
         if refresh_offers || offers_refreshed {
             self.lan_send_offers(conn, &mut gm, true);
         }

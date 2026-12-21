@@ -17,7 +17,7 @@ use horizon_chunk_store::sim::Rng;
 use horizon_client_lib::{
     chunk::{Chunk, LevelShape, LevelShapes, SavedProto},
     containers::BlockEntity,
-    save::{self, BackendChunk, BackendContext, SaveDir, SessionLock},
+    save::{self, BackendChunk, BackendContext, SessionLock},
 };
 use horizon_core::{
     nbt::{JavaString, Limits, NamedTag, Tag},
@@ -88,7 +88,7 @@ fn fixture_dimension(root: &Path, shape: LevelShape, seed: u64) -> [NamedTag; 4]
         priority: TickPriority::Normal,
     });
     extras.fluid_ticks.push(SavedTick {
-        kind: TickTypeId(1),
+        kind: TickTypeId(2),
         pos: BlockPos::new(pos.0, pos.1, pos.2),
         delay: 3,
         priority: TickPriority::Normal,
@@ -100,6 +100,8 @@ fn fixture_dimension(root: &Path, shape: LevelShape, seed: u64) -> [NamedTag; 4]
             decorated: true,
             block_entities: Vec::new(),
             entities: Vec::new(),
+            noise_biomes: None,
+            retrogen: None,
         },
         base.registry,
         base.biomes,
@@ -605,6 +607,7 @@ fn any_dimension_is_native_or_switching(world: &Path) -> bool {
     })
 }
 
+#[cfg(unix)]
 fn assert_vanilla_and_horizon_crash_invariants(
     world: &Path,
     into: Format,
@@ -677,7 +680,7 @@ fn assert_vanilla_and_horizon_crash_invariants(
             "{label}: prepare_world_storage allowed write"
         );
         assert!(
-            SaveDir::for_world(world, "minecraft:overworld", LevelShape::OVERWORLD).is_err(),
+            save::SaveDir::for_world(world, "minecraft:overworld", LevelShape::OVERWORLD).is_err(),
             "{label}: SaveDir::for_world allowed open"
         );
         assert!(

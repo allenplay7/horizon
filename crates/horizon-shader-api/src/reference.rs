@@ -15,7 +15,7 @@ use crate::manifest::{
 };
 use crate::package::{MAX_TOTAL, MAX_WGSL};
 use crate::stages::{
-    GROUP, KEPT_BINDING, MOTION_BINDING, PBR_NORMALS_BINDING, PBR_SPECULAR_BINDING,
+    GROUP, KEPT_BINDING, MOTION_BINDING, POST_PBR_NORMALS_BINDING, POST_PBR_SPECULAR_BINDING,
     RAY_ENTITY_RETAINED_BINDING, RAY_ENTITY_STORE_BINDING, RAY_LIGHTS_BINDING, RAY_LOOKS_BINDING,
     RAY_SCENE_BINDING, RAY_SPRITE_ARRAYS, RAY_SPRITES_BINDING, StageKind,
 };
@@ -315,7 +315,7 @@ fn ray_tracing() -> String {
         "Bindings {RAY_SCENE_BINDING} to {} of group {GROUP} hold the scene while the game traces ({RAY_ENTITY_STORE_BINDING} to\n\
          {RAY_ENTITY_RETAINED_BINDING} the entity layer, for a pack that names it, {RAY_LIGHTS_BINDING} the light sources, for a pass that\n\
          names them under `lights = true`), and in a post, compute or `[[before_world]]` pass bindings\n\
-         {PBR_NORMALS_BINDING} and {PBR_SPECULAR_BINDING} the LabPBR maps (the material and entity stages have them there already).\n\
+         {POST_PBR_NORMALS_BINDING} and {POST_PBR_SPECULAR_BINDING} the LabPBR maps (the material and entity stages have them at bindings 12 and 13).\n\
          Binding {RAY_LOOKS_BINDING} holds terrain hit looks for a stage that reads `RayHit.tint`, `shade` or `ao` from its entry point,\n\
          or calls `candidate_tint` from it.\n\
          These bindings are Horizon's, as their `horizon_` names say, and change with the renderer.\n\n",
@@ -345,7 +345,12 @@ fn kept() -> String {
          or `scale`, isn't the last entry and doesn't advance `previous`. An ordinary pass lists what it `reads`, and its\n  \
          `output` may name a kept texture, which it draws at that texture's size.\n\
          - An option's `resets = \"view\"` clears the view's kept resources when the player changes it, `\"world\"` all\n  \
-         of them.\n\n\
+         of them.\n\
+         - `option = \"<option>\"` on `[[post]]`, `[[before_world]]` and `[[resource]]`: the entry runs only while that\n  \
+         option is not 0. A raster `[[post]]` pass left out is omitted from the chain and its `output` stays zeroed; a\n  \
+         compute or `[[before_world]]` pass left out is skipped before pipeline creation. A disabled resource\n  \
+         has no GPU allocation. Passes that read, write or use a gated resource as their output must use the\n  \
+         same option. The last `[[post]]` entry cannot have `option`. The option needs no WGSL `override`.\n\n\
          A pass lists every resource it uses: in `reads` this frame's `x` or last frame's `x_previous`, in `writes` (a\n\
          compute pass's) `x`, once. An `output` is its pass's write. Its prelude declares only what it lists, so a name\n\
          it doesn't list is the file's own, and using such a resource is refused as unlisted. The check also refuses a\n\
@@ -398,7 +403,7 @@ fn kept() -> String {
                 both | Horizon restarted the pack's history (a screenshot sequence's first shot).\n\
                 both | Another world or dimension, or its meshes were rebuilt (a render setting).\n\
                 both | The camera moved further than `[kept] reach` since last frame.\n\
-                view | Over half a second since last frame, as `delta_time` 0.\n\
+                view | A gap since last frame of at least half a second and at least four recent frame times, as `delta_time` 0: a renderer slower than 8 fps keeps its own frames' real `delta_time`.\n\
                 view | The render size or the window's changed.\n\
                 view | The output turned HDR or SDR.\n\
                 its `resets` | The player changed an option marked `resets`.";
@@ -453,6 +458,22 @@ models mods prepare store none. In a frame where a mod draws prepared models, Ho
 the moving block entities with its own pipeline too (the entity stage doesn't run for them), so of all that only the
 block entities at rest that the block entity cache keeps store a surface. Without the key (the default) nothing
 changes: `set_surface` isn't in the entity prelude and entities read as not `present`.
+
+## `[material] surface_material`
+
+`surface_material = true` packs the surface target's 128 bits: x the normal as two `snorm16` values, y `smoothness`,
+`reflectance`, `porosity` and `emission` as four `unorm8` values, z `data` as a bfloat16 style value and a 16 bit
+material id, and w the fragment depth. The material stage gets `set_surface_material`; `set_surface` preserves the
+other packed fields. `surface_at` exposes the packed fields through `SurfaceData`; without the key the existing full
+float layout remains and those fields are zero. Entity surfaces use the same packed layout when both surface features
+apply.
+
+## `[material] surface_albedo`
+
+`surface_albedo = true` adds an `Rg32Uint` target. Its x word stores albedo RGB and ambient occlusion, and its y word
+stores block light, sky light and a presence marker. The material stage gets `set_surface_albedo`; post and compute
+stages get `AlbedoData`, `albedo_at` and `scene_albedo` at binding 12. Traced post and compute LabPBR maps use bindings
+82 and 83. Terrain is single sampled while this feature is enabled because 4 times MSAA is not guaranteed for `Rg32Uint`.
 
 ";
 
@@ -746,8 +767,11 @@ pub fn markdown() -> String {
          A pack runs only after it passes `horizon_shader_api::check` (the game when it loads a pack, the launcher before it\n\
          installs one, the registry's CI): each stage is parsed and validated by naga, checked against its signature and\n\
          the rules above, and translated for Vulkan (SPIR-V), Metal and DirectX 12 (HLSL) with its options at their\n\
-         defaults, minimums and maximums. Every option must be an `override` of its type in some stage; an `override`\n\
-         that is no option needs a default.\n\n\
+         defaults, minimums and maximums. Every option must be an `override` of its type in some stage unless it is read by\n\
+         `[shadow]`'s `resolution_option`, `distance_option` or `entities_option`, `[reflection]`'s `scale_option`,\n\
+         `[sky]`'s `moon_period_option` or `sun_path_rotation_option`, or the `option` of a `[[post]]`, `[[before_world]]`\n\
+         or `[[resource]]` entry.\n\
+         An `override` without a matching option needs a default.\n\n\
          ## Tables and constants\n\n\
          On Vulkan, a read of a module-level `const` array with an index known only at run time first stores the whole array\n\
          to a temporary, again on each turn of a loop, which can cost milliseconds a frame. Declare such a table\n\

@@ -34,6 +34,7 @@ pub(super) fn meets_players(kind: &ProjectileKind) -> bool {
         kind,
         ProjectileKind::Arrow { .. }
             | ProjectileKind::Snowball
+            | ProjectileKind::IceBall
             | ProjectileKind::Egg
             | ProjectileKind::Potion(..)
             | ProjectileKind::ExperienceBottle
@@ -129,7 +130,7 @@ pub(super) struct Strike {
     /// `Player.attack`'s damage source: `player_attack`, or `mace_smash` for a mace after a fall
     /// (the weapon's own `damage_type` component first). It names the death message
     /// ("was smashed by") and is what the damage hooks see.
-    damage_type: String,
+    pub(super) damage_type: String,
     sweep: Option<[f64; 3]>,
     /// `causeExtraKnockback`: its strength and direction (the attacker's
     /// yaw), and whether the hit is a sprinting knockback attack.
@@ -140,6 +141,9 @@ pub(super) struct Strike {
     /// The attacker's main-hand item with a custom name, for the death
     /// message's `.item` form.
     item: Option<horizon_client::text::Text>,
+    /// The weapon stack taken before the hit (`Player.attack` takes
+    /// `getWeaponItem()` before hurt/Thorns).
+    pub(super) weapon: Option<horizon_client::items::ItemStack>,
     /// The weapon's `minecraft:ignite` (Fire Aspect) on the victim, in
     /// seconds (`EnchantmentHelper.doPostAttackEffects`).
     ignite: f32,
@@ -191,6 +195,7 @@ impl Strike {
             knockback_attack: false,
             team: None,
             item: None,
+            weapon: None,
             ignite: 0.0,
         }
     }
@@ -314,8 +319,7 @@ impl Game<'_> {
                 .find(|g| g.entity_id == victim as i32)
                 .map(|g| g.position)
         });
-        let (strength, knockback_attack) =
-            self.extra_knockback("minecraft:player", origin, scale);
+        let (strength, knockback_attack) = self.extra_knockback("minecraft:player", origin, scale);
         let (xd, zd) = self.extra_knockback_direction();
         self.attack_ticks = 0;
         self.swing_arm();
@@ -352,6 +356,7 @@ impl Game<'_> {
             knockback_attack,
             team: self.player_team().cloned(),
             item: self.main_hand_custom_name(),
+            weapon: self.held().cloned(),
             ignite,
         })
     }
@@ -455,6 +460,16 @@ impl Game<'_> {
             who: Who::Player,
             at,
         };
+        // A guest shooter's record remains available during the victim's
+        // turn. The host's is swapped out, so record their arrow here.
+        if p.guest.is_none()
+            && matches!(p.kind, ProjectileKind::Arrow { .. })
+            && let Hit::Entity {
+                who: Who::Mob(id), ..
+            } = hit
+        {
+            self.remember_projectile_target(p, Some(id));
+        }
         let shooter = self.player_attacker(p.guest);
         let effect_attacker = shooter
             .as_ref()
@@ -752,7 +767,10 @@ impl Game<'_> {
             .map_or([0.0; 3], |p| [p.position.x, p.position.y, p.position.z]);
         let custom_damage = self
             .held()
-            .filter(|_| self.stations().enchantments.has_custom_damage_effects())
+            .filter(|_| {
+                self.stations().enchantments.has_custom_damage_effects()
+                    || self.stations().enchantments.has_native_post_attack()
+            })
             .zip(self.player.as_ref())
             .map(|(held, player)| {
                 let weapon = self.item_combat_stack(held);
@@ -858,9 +876,13 @@ impl Game<'_> {
                         let _ = p.ignite_for_ticks((sweep.ignite * 20.0) as i32);
                     }
                     // The swept player's thorns are dealt after the hit.
-                    return g.thorns_damage();
+                    let feet = g
+                        .player
+                        .as_ref()
+                        .map_or([0.0; 3], |p| [p.position.x, p.position.y, p.position.z]);
+                    return (true, feet, g.thorns_damage());
                 }
-                Vec::new()
+                (false, [0.0; 3], Vec::new())
             })
         };
         for (victim, id, team) in victims {
@@ -874,7 +896,9 @@ impl Game<'_> {
                 continue;
             }
             let Victim::Guest(conn) = victim;
-            let thorns = self.guest_struck_by(conn, land).unwrap_or_default();
+            let (hurt, feet, thorns) =
+                self.guest_struck_by(conn, land)
+                    .unwrap_or((false, [0.0; 3], Vec::new()));
             // doPostAttackEffects' victim side: its armour's thorns hurt the
             // attacker, as on a direct hit (pvp_land).
             let thorns_cause = self.player_attacker(victim.conn());
@@ -893,6 +917,28 @@ impl Game<'_> {
                             }
                             g.hurt_player_by("minecraft:thorns", damage)
                         });
+                    }
+                }
+            }
+            if hurt {
+                let tell = |g: &mut Self| {
+                    if let Some(damage) = &sweep.custom_damage {
+                        g.dispatch_weapon_post_attack(
+                            &damage.weapon,
+                            g.own_entity_id() as u32,
+                            "minecraft:player",
+                            id as u32,
+                            "minecraft:player",
+                            Some(feet),
+                            "minecraft:player_attack",
+                            None,
+                        );
+                    }
+                };
+                match sweep.attacker {
+                    None => tell(self),
+                    Some(conn) => {
+                        let _ = self.as_guest(conn, tell);
                     }
                 }
             }

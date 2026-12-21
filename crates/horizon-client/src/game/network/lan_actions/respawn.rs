@@ -408,6 +408,7 @@ impl Game<'_> {
                 ));
             });
             let g = &host.hub.guests[gi];
+            let is_vop = g.is_virtual_operator();
             let (id, at) = (g.entity_id, g.position);
             // `LivingEntity.remove` rechecks the combat tracker on any
             // death, whatever route the death message takes below (an
@@ -426,11 +427,13 @@ impl Game<'_> {
                 self.ui
                     .rules
                     .bool_at(horizon_client::gamerules::vanilla::KEEP_INVENTORY)
-                    || g.game_mode == SPECTATOR,
+                    || g.game_mode == SPECTATOR
+                    || is_vop,
             );
             let (name, uuid) = (g.name.clone(), g.uuid);
-            // ServerPlayer.die: dropAllDeathLoot unless a spectator, from the eyes less 0.3.
-            let drops = (g.game_mode != SPECTATOR)
+            // ServerPlayer.die: dropAllDeathLoot unless a spectator (or hidden virtual operator),
+            // from the eyes less 0.3.
+            let drops = (!is_vop && g.game_mode != SPECTATOR)
                 .then(|| [at[0], at[1] + g.eye_height() - f64::from(0.3f32), at[2]]);
             let cause = host.play.get_mut(&conn).and_then(|p| p.death_cause.take());
             // Where in its life the guest died (horizon-rust/horizon#16273): the deaths around a join, a
@@ -487,10 +490,12 @@ impl Game<'_> {
             // death.attack.message_too_long hover), built at the send. The
             // broadcast keeps the full message, as vanilla's does.
             let mut kill_message: Option<horizon_core::nbt::Tag> = None;
-            let message = if self
-                .ui
-                .rules
-                .bool_at(horizon_client::gamerules::vanilla::SHOW_DEATH_MESSAGES)
+            // Hidden virtual operators never broadcast death messages or record player death logs.
+            let message = if !is_vop
+                && self
+                    .ui
+                    .rules
+                    .bool_at(horizon_client::gamerules::vanilla::SHOW_DEATH_MESSAGES)
             {
                 let me = self.player_text(&name, uuid);
                 let display_name = me.clone();
@@ -572,7 +577,9 @@ impl Game<'_> {
                 }),
             );
             // LivingEntity.die: the death animation, the dying player included.
-            host.hub.entity_event(id, 3);
+            if !is_vop {
+                host.hub.entity_event(id, 3);
+            }
             let recently_hit = killing.is_some()
                 && self
                     .guest_combat
@@ -607,10 +614,11 @@ impl Game<'_> {
             // nearby takes the experience (before the loot is dropped), as it
             // does for a mob.
             let mut catalyst_xp = 0;
-            let consumed = self.catalyst_takes_experience(at, |_| {
-                catalyst_xp = reward;
-                catalyst_xp
-            });
+            let consumed = !is_vop
+                && self.catalyst_takes_experience(at, |_| {
+                    catalyst_xp = reward;
+                    catalyst_xp
+                });
             // CatalystListener: with experience to take, the player who last
             // hurt them gets KILL_MOB_NEAR_SCULK_CATALYST.
             if consumed && catalyst_xp > 0 {
@@ -819,6 +827,15 @@ impl Game<'_> {
         blow: Option<(String, Option<u32>)>,
     ) {
         const TRIGGER: &str = "minecraft:entity_killed_player";
+        // The integrated owner already fired it in its serving turn
+        // (`record_combat`'s local drain); a LAN guest's fires only here.
+        if self
+            .guest_combat
+            .get(&conn)
+            .is_some_and(|c| c.killed_player_already_fired())
+        {
+            return;
+        }
         let now = self.world.game_time;
         let Some(id) = self
             .guest_combat
@@ -876,7 +893,7 @@ impl Game<'_> {
     /// The dying guest's last blow (`LivingEntity.getLastDamageSource`), its
     /// damage type and causing entity as the combat record held them, as a
     /// damage source: the projectile as the direct entity.
-    pub(super) fn guest_killing_blow(
+    pub(in crate::game) fn guest_killing_blow(
         &self,
         blow: Option<(String, Option<u32>)>,
         at: [f64; 3],
@@ -893,7 +910,7 @@ impl Game<'_> {
 
     /// The entity behind a combat record's id, as `trigger`'s predicates see
     /// it: the player in place, a guest, or a mob.
-    pub(super) fn guest_entity_view(
+    pub(in crate::game) fn guest_entity_view(
         &self,
         id: u32,
         trigger: &str,

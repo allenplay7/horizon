@@ -368,7 +368,8 @@ impl Game<'_> {
     /// within 32 blocks, as `ServerLevel.sendParticles` does: each offset is
     /// a Gaussian times `spread`, and `speed` scales their motion (a zero
     /// count sends one particle moving along `spread`). Block particle types
-    /// need `state`; item particles need a validated stack; trail and vibration aren't supported.
+    /// need `state`; item, trail and vibration particles need their option
+    /// fields (a validated stack, a target, a destination).
     /// True means queued, not drawn.
     pub(super) fn level_send_particles(
         &mut self,
@@ -837,7 +838,7 @@ mod tests {
                 game.lan_global_events,
                 [("minecraft:overworld", 1023, [1, 64, 2], 0)]
             );
-            assert_eq!(game.lan_entity_events, [(10, 3)]);
+            assert_eq!(game.queued_entity_packets(), [(10, 3)]);
 
             let sent = packets(&rx);
             assert_eq!(sent.len(), 2);

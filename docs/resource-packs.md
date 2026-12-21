@@ -41,6 +41,11 @@ assets, paletted textures, entity and block entity renderers, particles, the gam
 renderer, clouds, GPU warn list, regional compliance, splashes and waypoint styles. Every row below comes from one
 of them.
 
+The server-offer parity audit records configuration payload channels in its raw traces. For comparison,
+it projects out per player only Horizon's `horizon:build` and `horizon:payloads` pair directly before
+known-pack selection; vanilla clients ignore those extensions, and the raw transcript keeps both lines.
+The pack offer, its place in configuration, and the client's response are compared with vanilla.
+
 ## The table
 
 **Works**: Horizon reads it from the pack and draws or plays it like vanilla. **Partly**: some of it.
@@ -120,6 +125,16 @@ texture page. Bitmap color and grayscale coverage pages are separate, with vanil
 spacing and UV inset. This applies to ordinary, polygon-offset, and see-through world text.
 With no replacement shader those draws still use Horizon's shared glyph atlas. Font rasterization
 and glyph selection are unchanged.
+
+Sign outlines use the ordinary text program and the letters use polygon offset. When a
+shader pack draws the sign with `gbuffers_block`, it also draws the lettering. With
+Improved Transparency, the depth-tested text variants must support all three OIT stages;
+an unsupported variant uses native text. See-through text is drawn separately.
+
+`core/text` can `#include <polytone_globals.glsl>` and use expression uniforms from
+`assets/minecraft/polytone/shader_modifiers/core/text.json`. For example, `{"Weather":"g.rain"}`
+feeds `layout(std140) uniform Weather { float rain; };` each frame. These values do not
+require a post chain. Outside a world the blocks are zero.
 
 ## Polytone packs
 

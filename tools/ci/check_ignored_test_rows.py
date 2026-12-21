@@ -50,8 +50,10 @@ def daily_problems(rows, targets, matrix):
         elif ignored_tests.shard_runs(row.package, row.reference):
             if not any(ignored_tests.parse_shard(shard)[0] == row.package for shard in matrix):
                 problems.append(f"{where}: no leg runs {row.package}'s shard")
-        elif (leg := ignored_shards.daily_rows_leg(row.package)) not in matrix or \
+        elif not any(leg in matrix for leg in ignored_shards.daily_rows_leg_names(
+                ignored_shards.workspace_members()[row.package][1])) or \
                 row.test not in groups.get((row.package, row.reference), ()):
+            leg = ignored_shards.daily_rows_leg(row.package)
             problems.append(f"{where}: no leg runs it (the {leg} leg is missing)")
     return problems
 
@@ -211,7 +213,7 @@ if __name__ == "__main__":
     print(f"{len(rows)} rows in {len({row.file for row in rows})} files of {ignored_tests.POLICY_PATH}/")
     daily = [row for row in rows if row.mark == "daily"]
     problems = daily_problems(daily, ignored_shards.workspace_targets(),
-                              [*ignored_shards.expand(ignored_shards.SHARDS), *ignored_shards.DAILY_ROWS_LEGS.values()])
+                              [*ignored_shards.expand(ignored_shards.SHARDS), *(leg for workspace in ignored_shards.WORKSPACES for leg in ignored_shards.daily_rows_leg_names(workspace))])
     ignored = ignored_functions()
     functions = [(path, line, name, packages) for path, line, name, packages, _, daily in ignored if daily]
     problems += source_problems(daily, functions)

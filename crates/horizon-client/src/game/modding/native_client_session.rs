@@ -75,14 +75,72 @@ impl Game<'_> {
         self.native_session()?;
         Some(waypoints(&self.waypoints))
     }
-    /// The local player's fishing hook: its position and whether a fish is biting. None
-    /// when no hook is out or outside a logged-in client world.
+    /// The local player's fishing hook: its position, whether a fish is biting, and whether
+    /// it floats in open water. None when no hook is out or outside a logged-in client world.
     pub(super) fn native_client_fishing_hook(&self) -> Option<mod_api::ClientFishingHook> {
         self.native_session()?;
-        let (position, biting) = self.local_fishing_hook()?;
+        let (position, biting, open_water) = self.local_fishing_hook()?;
         Some(mod_api::ClientFishingHook::new(
             mod_api::Vec3::new(position.x, position.y, position.z),
             biting,
+            open_water,
+        ))
+    }
+
+    /// The lectern block entity this client tracks at `pos`: its book and
+    /// current page. None outside a logged-in client world or when no
+    /// lectern is tracked there.
+    pub(super) fn native_client_lectern(&self, pos: BlockPos) -> Option<mod_api::ClientLectern> {
+        use super::api_values::TryIntoApi;
+        self.native_session()?;
+        let horizon_client::containers::BlockEntity::Lectern(lectern) =
+            self.world.block_entities.get(&(pos.x, pos.y, pos.z))?
+        else {
+            return None;
+        };
+        Some(mod_api::ClientLectern::new(
+            pos,
+            lectern
+                .book
+                .as_ref()
+                .and_then(|book| book.try_into_api().ok()),
+            usize::try_from(lectern.page).unwrap_or(0),
+        ))
+    }
+
+    /// The server dialog open now, read-only. No session gate: dialogs open
+    /// during configuration, before a logged-in world exists.
+    pub(super) fn native_client_dialog_view(&self) -> Option<mod_api::ClientDialogView> {
+        self.dialogs.open_dialog().map(dialog_view)
+    }
+
+    /// The last multiplayer disconnect, kept for the disconnected screen.
+    /// No session gate: that screen is where the read is for. The address goes
+    /// through the same redaction as `client_server`.
+    pub(super) fn native_client_last_disconnect(&self) -> Option<mod_api::ClientDisconnect> {
+        let last = self.last_server.last_disconnect()?;
+        Some(mod_api::ClientDisconnect::new(
+            last.reason.clone(),
+            last.address
+                .as_deref()
+                .map(horizon_client::net::shown_address),
+            match last.kind {
+                horizon_client::last_server::DisconnectKind::UserQuit => {
+                    mod_api::ClientDisconnectKind::UserQuit
+                }
+                horizon_client::last_server::DisconnectKind::Kicked => {
+                    mod_api::ClientDisconnectKind::Kicked
+                }
+                horizon_client::last_server::DisconnectKind::ServerClosed => {
+                    mod_api::ClientDisconnectKind::ServerClosed
+                }
+                horizon_client::last_server::DisconnectKind::NetworkError => {
+                    mod_api::ClientDisconnectKind::NetworkError
+                }
+                horizon_client::last_server::DisconnectKind::Other => {
+                    mod_api::ClientDisconnectKind::Other
+                }
+            },
         ))
     }
 
@@ -332,13 +390,33 @@ impl Game<'_> {
             return false;
         }
         match (a < 9, b < 9) {
-            (_, true) => self.tweak_click(a, b as i32, horizon_client::menu::Input::Swap),
-            (true, false) => self.tweak_click(b, a as i32, horizon_client::menu::Input::Swap),
+            (_, true) => self.click_inventory_slot(a, b as i32, horizon_client::menu::Input::Swap),
+            (true, false) => {
+                self.click_inventory_slot(b, a as i32, horizon_client::menu::Input::Swap)
+            }
             // Both in the backpack: hotbar slot 0 acts as a bridge (3 SWAP clicks restore slot 0).
             (false, false) => [a, b, a]
                 .into_iter()
-                .all(|s| self.tweak_click(s, 0, horizon_client::menu::Input::Swap)),
+                .all(|s| self.click_inventory_slot(s, 0, horizon_client::menu::Input::Swap)),
         }
+    }
+
+    fn click_inventory_slot(
+        &mut self,
+        slot: usize,
+        button: i32,
+        input: horizon_client::menu::Input,
+    ) -> bool {
+        if self.remote.is_some() {
+            return self.remote_menu_ops(&[(Some(slot), button, input)]);
+        }
+        if !self.click_open_inventory(Some(slot), button, input) {
+            return false;
+        }
+        if let Some(key) = self.container {
+            self.container_changed(key);
+        }
+        true
     }
 
     /// The local player's chest armor stack (armor slot 1, container slot 501), as worn by the
@@ -393,10 +471,10 @@ impl Game<'_> {
             return false;
         }
         let before = self.armor[1].clone();
-        let swapped = self.tweak_click(s, 0, horizon_client::menu::Input::Pickup)
-            && self.tweak_click(501, 0, horizon_client::menu::Input::Pickup)
+        let swapped = self.click_inventory_slot(s, 0, horizon_client::menu::Input::Pickup)
+            && self.click_inventory_slot(501, 0, horizon_client::menu::Input::Pickup)
             && (self.carried.is_none()
-                || self.tweak_click(s, 0, horizon_client::menu::Input::Pickup));
+                || self.click_inventory_slot(s, 0, horizon_client::menu::Input::Pickup));
         swapped && self.armor[1] != before
     }
 
@@ -480,6 +558,45 @@ impl Game<'_> {
         self.native_local_status(player)?;
         Some(self.ambience.moodiness)
     }
+
+    /// Sets the local player's stored body yaw (`LivingEntity.setYBodyRot`)
+    /// without wrapping or overwriting `previous_body_yaw`.
+    pub(super) fn player_set_body_yaw(
+        &mut self,
+        player: PlayerRef,
+        yaw: f32,
+    ) -> Result<bool, mod_api::LevelWriteError> {
+        if !yaw.is_finite() || self.native_local_status(player).is_none() {
+            return Ok(false);
+        }
+        let Some(p) = self.player.as_ref() else {
+            return Ok(false);
+        };
+        if self.player_model.is_none() {
+            let Some(kind) = self.res.player_type().clone() else {
+                return Ok(false);
+            };
+            let mut m = horizon_client::mobs::Mob::new(0, kind, p.position, self.yaw);
+            m.body_yaw = 0.0;
+            m.previous_body_yaw = 0.0;
+            m.head_pitch = self.pitch;
+            if let Some(mount) = self
+                .riding
+                .and_then(|id| self.mobs.iter().find(|mob| mob.id == id))
+            {
+                m.extra.mount = Some(mount.id);
+                m.extra.vehicle_body = Some((mount.id, mount.previous_body_yaw, mount.body_yaw));
+            }
+            self.player_model = Some(m);
+        }
+        if let Some(m) = self.player_model.as_mut() {
+            m.body_yaw = yaw;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Uses the local player's held item on the block at `pos`
     /// (`MultiPlayerGameMode.performUseItemOn`), as a right click on that block does. The
     /// packet carries the hand (`offhand` for the off hand, the main hand otherwise), the
@@ -523,6 +640,58 @@ impl Game<'_> {
         let uuid = (u128::from(uuid[0]) << 64) | u128::from(uuid[1]);
         self.send_play(S::TeleportToEntity(play::TeleportToEntity { uuid }))
     }
+}
+
+/// The open dialog as `client_dialog_view` reads it: title, body, inputs
+/// with typed kinds, and button labels, in sent order.
+fn dialog_view(dialog: &horizon_client::dialog::Dialog) -> mod_api::ClientDialogView {
+    use super::api_values::TryIntoApi;
+    use horizon_client::dialog::{Body, Control, Kind};
+    let text = |text: &horizon_client::text::Text| {
+        text.try_into_api()
+            .unwrap_or_else(|_| mod_api::Text::literal(text.plain()))
+    };
+    let body = dialog
+        .body
+        .iter()
+        .filter_map(|body| match body {
+            Body::Message { contents, .. } => Some(text(contents)),
+            Body::Item { description, .. } => description.as_ref().map(|(d, _)| text(d)),
+        })
+        .collect();
+    let inputs = dialog
+        .inputs
+        .iter()
+        .map(|input| {
+            let (label, kind) = match &input.control {
+                Control::Text { label, .. } => (label, mod_api::ClientDialogInputKind::Text),
+                Control::Boolean { label, .. } => (label, mod_api::ClientDialogInputKind::Boolean),
+                Control::SingleOption { label, .. } => {
+                    (label, mod_api::ClientDialogInputKind::SingleOption)
+                }
+                Control::NumberRange { label, .. } => {
+                    (label, mod_api::ClientDialogInputKind::NumberRange)
+                }
+            };
+            mod_api::ClientDialogInput::new(input.key.clone(), text(label), kind)
+        })
+        .collect();
+    let buttons = match &dialog.kind {
+        Kind::Notice(button) => vec![text(&button.label)],
+        Kind::Confirmation { yes, no } => vec![text(&yes.label), text(&no.label)],
+        Kind::MultiAction { actions, exit, .. } => actions
+            .iter()
+            .chain(exit.iter())
+            .map(|button| text(&button.label))
+            .collect(),
+        Kind::ServerLinks { exit, .. } => exit.iter().map(|button| text(&button.label)).collect(),
+        Kind::DialogList { entries, exit, .. } => entries
+            .iter()
+            .chain(exit.iter())
+            .map(|button| text(&button.label))
+            .collect(),
+    };
+    mod_api::ClientDialogView::new(text(&dialog.title), body, inputs, buttons)
 }
 
 /// `PlayerTabOverlay`'s list: the overlay's own order and cap (`tab_list::sorted_players`) and
@@ -593,6 +762,82 @@ pub(super) mod tests {
     use super::super::native_entity_refs::tests::with_client_game;
     use super::*;
 
+    /// A pre-join server dialog reads with its title, body, typed input
+    /// kinds and button labels; no logged-in session is involved in the read.
+    #[test]
+    fn a_server_dialog_reads_with_typed_input_kinds() {
+        use horizon_client::dialog::{Body, Button, Control, Dialog, Input, Kind};
+        use horizon_client::text::Text as EngineText;
+        fn plain(text: &mod_api::Text) -> String {
+            let own = match &text.content {
+                mod_api::text::TextContent::Literal(words) => words.as_str(),
+                _ => "",
+            };
+            text.children
+                .iter()
+                .map(plain)
+                .fold(own.to_owned(), |all, c| all + &c)
+        }
+        let button = |label: &str| Button {
+            label: EngineText::literal(label),
+            tooltip: None,
+            width: 150,
+            action: None,
+        };
+        let dialog = Dialog {
+            kind: Kind::Confirmation {
+                yes: button("Log in"),
+                no: button("Cancel"),
+            },
+            title: EngineText::literal("Login"),
+            external_title: None,
+            can_close_with_escape: true,
+            pause: true,
+            after_action: horizon_client::dialog::AfterAction::Close,
+            body: vec![Body::Message {
+                contents: EngineText::literal("Enter your password"),
+                width: 200,
+            }],
+            inputs: vec![
+                Input {
+                    key: "password".into(),
+                    control: Control::Text {
+                        width: 200,
+                        label: EngineText::literal("Password"),
+                        label_visible: true,
+                        initial: String::new(),
+                        max_length: 64,
+                        multiline: None,
+                    },
+                },
+                Input {
+                    key: "remember".into(),
+                    control: Control::Boolean {
+                        label: EngineText::literal("Remember me"),
+                        initial: false,
+                        on_true: "true".into(),
+                        on_false: "false".into(),
+                    },
+                },
+            ],
+        };
+        let view = dialog_view(&dialog);
+        assert_eq!(plain(&view.title), "Login");
+        assert_eq!(
+            view.body.iter().map(plain).collect::<Vec<_>>(),
+            ["Enter your password"]
+        );
+        assert_eq!(view.inputs.len(), 2);
+        assert_eq!(view.inputs[0].key, "password");
+        assert_eq!(plain(&view.inputs[0].label), "Password");
+        assert_eq!(view.inputs[0].kind, mod_api::ClientDialogInputKind::Text);
+        assert_eq!(view.inputs[1].key, "remember");
+        assert_eq!(view.inputs[1].kind, mod_api::ClientDialogInputKind::Boolean);
+        assert_eq!(
+            view.buttons.iter().map(plain).collect::<Vec<_>>(),
+            ["Log in", "Cancel"]
+        );
+    }
     /// The Tab overlay's names, order, cap, header and footer, as `client_tab_list` reads them.
     #[test]
     fn the_tab_list_reads_as_the_overlay_draws_it() {
@@ -874,6 +1119,7 @@ pub(super) mod tests {
             let hook = game.client_session().client_fishing_hook().unwrap();
             assert_eq!(hook.position, mod_api::Vec3::new(4.0, 5.0, 6.0));
             assert!(!hook.biting, "no bite yet");
+            assert!(!hook.open_water, "no water around the bobber yet");
 
             // DATA_BITING from the server.
             game.handle_packet(C::SetEntityData(play::SetEntityData {
@@ -895,6 +1141,36 @@ pub(super) mod tests {
                 "the bite ends"
             );
 
+            // Open water around the bobber's block (4, 5, 6): a water layer under it
+            // and air above, across calculateOpenWater's whole 5x4x5 area. The read
+            // answers live, with no bite and no bobbing tick in between.
+            let (water, stone) = {
+                let registry = &game.pack.assets.registry;
+                (
+                    registry.default_state("minecraft:water").unwrap(),
+                    registry.default_state("minecraft:stone").unwrap(),
+                )
+            };
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            for x in 2..=6 {
+                for z in 4..=8 {
+                    game.world.set(x, 4, z, water).unwrap();
+                }
+            }
+            assert!(
+                game.client_session().client_fishing_hook().unwrap().open_water,
+                "open water under the bobber reads open during the lure wait"
+            );
+            // One solid block in the area encloses it.
+            game.world.set(4, 6, 6, stone).unwrap();
+            assert!(
+                !game.client_session().client_fishing_hook().unwrap().open_water,
+                "enclosed water reads not open"
+            );
+
             // Another player's bobber does not move the read.
             game.handle_packet(C::AddEntity(play::AddEntity {
                 id: 12,
@@ -910,6 +1186,44 @@ pub(super) mod tests {
             .unwrap();
             let hook = game.client_session().client_fishing_hook().unwrap();
             assert_eq!(hook.position, mod_api::Vec3::new(4.0, 5.0, 6.0));
+        });
+    }
+
+    /// A lectern read follows the block entity this client tracks.
+    #[test]
+    #[ignore = "daily"]
+    fn lectern_read_follows_the_tracked_block_entity() {
+        use horizon_client::containers::{BlockEntity, Lectern};
+        use horizon_client::items::ItemStack;
+
+        with_client_game(|game| {
+            let pos = BlockPos::new(3, 64, -2);
+            assert_eq!(game.client_session().client_lectern(pos), None);
+            let _server = logged_client(game);
+            assert_eq!(game.client_session().client_lectern(pos), None);
+
+            game.world.block_entities.insert(
+                (pos.x, pos.y, pos.z),
+                BlockEntity::Lectern(Lectern {
+                    book: Some(ItemStack::new("minecraft:writable_book", 1)),
+                    page: 2,
+                }),
+            );
+            let lectern = game.client_session().client_lectern(pos).unwrap();
+            assert_eq!(lectern.pos, pos);
+            assert_eq!(lectern.page, 2);
+            assert!(lectern.book.is_some(), "the tracked book shows");
+
+            game.world.block_entities.insert(
+                (pos.x, pos.y, pos.z),
+                BlockEntity::Lectern(Lectern {
+                    book: None,
+                    page: 0,
+                }),
+            );
+            let lectern = game.client_session().client_lectern(pos).unwrap();
+            assert_eq!(lectern.book, None);
+            assert_eq!(lectern.page, 0);
         });
     }
 
@@ -1023,7 +1337,8 @@ pub(super) mod tests {
             assert_eq!(game.client_session().client_frame_stats(), None);
             game.remote = None;
             // A reconnect target must not be mistaken for the current session.
-            game.last_server.connecting("stale.example:25565", "OldPlayer", false);
+            game.last_server
+                .connecting("stale.example:25565", "OldPlayer", false);
             assert_eq!(game.client_session().client_server(), None);
         });
     }
@@ -1498,6 +1813,99 @@ pub(super) mod tests {
             let _swimming = game.local_is_swimming();
             let _fall_flying = game.local_is_fall_flying();
             game.screen = Screen::Inventory;
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn client_body_yaw_and_level_tick_rate_work_including_while_frozen() {
+        with_client_game(|game| {
+            let _server = logged_client(game);
+            game.player = Some(
+                horizon_client::motion::PlayerMotion::new(
+                    game.motion,
+                    horizon_core::geometry::Vec3::ZERO,
+                )
+                .unwrap(),
+            );
+            let player = game.local_player().unwrap();
+            let level = game.native_client_level().unwrap();
+
+            // Client PlayerRef::set_body_yaw writes raw body_yaw without wrapping
+            // or overwriting previous_body_yaw, and rejects non-finite / non-local.
+            assert_eq!(player.set_body_yaw(game, 395.0), Ok(true));
+            let model = game.player_model.as_ref().unwrap();
+            assert_eq!(model.body_yaw, 395.0);
+            assert_eq!(model.previous_body_yaw, 0.0);
+            assert_eq!(player.set_body_yaw(game, f32::NAN), Ok(false));
+            let other = mod_api::__private::game::player_ref(
+                mod_api::EntityRef::new(player.entity().epoch(), 999),
+                999,
+            );
+            assert_eq!(other.set_body_yaw(game, 10.0), Ok(false));
+
+            if let Some(path) = std::env::var_os("HORIZON_BODY_YAW_REFERENCE") {
+                let yaw: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                game.yaw = 15.0;
+                let at = game.player.as_ref().unwrap().position;
+                game.previous_position = at;
+                for kind in ["horse", "camel", "chicken", "pig"] {
+                    let ty = game
+                        .res
+                        .mob_types()
+                        .get(&format!("minecraft:{kind}"))
+                        .unwrap()
+                        .clone();
+                    let mut mount = horizon_client::mobs::Mob::new(8, ty, at, 0.0);
+                    mount.body_yaw = 405.0;
+                    game.mobs.push(mount);
+                    game.riding = Some(8);
+                    assert_eq!(player.set_body_yaw(game, 15.0), Ok(true));
+                    game.tick_player_model();
+                    let model = game.player_model.as_ref().unwrap();
+                    assert_eq!(model.previous_body_yaw, 15.0);
+                    assert_eq!(model.body_yaw, yaw[kind].as_f64().unwrap() as f32, "{kind}");
+                    game.riding = None;
+                    game.mobs.clear();
+                }
+            }
+
+            // LevelRef::tick_rate reads the configured rate even while frozen,
+            // and returns Ok(None) for other levels, stale handles, or no level.
+            assert_eq!(level.tick_rate(game), Ok(Some(20.0)));
+            game.clock.set_rate(40.0);
+            game.clock.set_frozen(true);
+            assert_eq!(level.tick_rate(game), Ok(Some(40.0)));
+            use mod_api::{ClientHost, Hooks, ModEntry, RenderFramePostEvent, RenderFramePreEvent};
+            use std::{sync::Arc, sync::Mutex, time::Duration};
+
+            struct Rates(mod_api::LevelRef, Arc<Mutex<[Option<f32>; 2]>>);
+            #[mod_api::__subscriptions]
+            impl Hooks for Rates {
+                fn render_frame_pre(&self, host: &mut dyn ClientHost, _: &mut RenderFramePreEvent) {
+                    self.1.lock().unwrap()[0] = self.0.tick_rate(host).unwrap();
+                }
+                fn render_frame_post(
+                    &self,
+                    host: &mut dyn ClientHost,
+                    _: &mut RenderFramePostEvent,
+                ) {
+                    self.1.lock().unwrap()[1] = self.0.tick_rate(host).unwrap();
+                }
+            }
+            let rates = Arc::new(Mutex::new([None; 2]));
+            let listener = ModEntry::new("rates", Box::new(Rates(level, rates.clone())));
+            mod_platform::testing::with_mods(vec![listener].into(), || {
+                game.native_render_frame_pre(Duration::ZERO, 1.0, 0.5);
+                game.native_render_frame_post(Duration::ZERO, 1.0, 0.5);
+            });
+            assert_eq!(*rates.lock().unwrap(), [Some(40.0); 2]);
+            let other_level =
+                mod_api::LevelRef::new(level.epoch(), super::super::Dim::Nether.key());
+            assert_eq!(other_level.tick_rate(game), Ok(None));
+            game.remote = None;
+            assert_eq!(level.tick_rate(game), Ok(None));
         });
     }
 

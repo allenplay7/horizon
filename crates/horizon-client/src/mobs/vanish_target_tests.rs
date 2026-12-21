@@ -74,6 +74,7 @@ fn hidden_player_is_untargetable_by_mobs_and_hostile_triggers() {
         woods: Default::default(),
         sign_texts: Default::default(),
         experience: Default::default(),
+        contacts: Default::default(),
     };
     let empty = VoxelShape::empty();
     let (min, max) = empty.discrete_bounds();
@@ -234,6 +235,10 @@ fn hidden_player_is_untargetable_by_mobs_and_hostile_triggers() {
         block_tags: &block_tags,
         landing: &landing,
         biomes: &biomes,
+        behaviours: None,
+        block_registries: None,
+        enabled_features: None,
+        api_level: None,
         mob_griefing: true,
         universal_anger: false,
         pvp: true,

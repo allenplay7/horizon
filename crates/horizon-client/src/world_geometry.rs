@@ -19,6 +19,8 @@ pub struct ModelCopy {
     pub origin: [f64; 3],
     pub transform: [f32; 12],
     pub tint: u32,
+    pub color: u32,
+    pub hidden_faces: u8,
     pub light: u32,
     pub overlay: u32,
 }
@@ -28,7 +30,6 @@ pub struct ModelCopy {
 pub struct ModelBatch {
     pub slot: u32,
     pub generation: u64,
-    pub translucent: bool,
     pub bounds: [[f32; 3]; 2],
 }
 
@@ -160,7 +161,7 @@ impl WorldGeometry {
         }
         validate_instances(instances)?;
         let mut stage = stage;
-        self.submit_validated_model(batch, instances, cull, |_, copy| stage(copy))
+        self.submit_validated_model(batch, instances, cull, |_, copy| Ok(stage(copy)))
     }
     /// Submit copies validated when written into persistent storage.
     pub fn submit_validated_model(
@@ -168,16 +169,13 @@ impl WorldGeometry {
         batch: ModelBatch,
         instances: &[ModelInstance],
         cull: Option<&impl crate::gfx::Cull>,
-        mut stage: impl FnMut(usize, &ModelCopy) -> bool,
+        mut stage: impl FnMut(usize, &ModelCopy) -> Result<bool, InstanceError>,
     ) -> Result<(), InstanceError> {
         if instances.is_empty() {
             return Ok(());
         }
         if instances.len() > INSTANCE_CAPACITY as usize {
             return Err(InstanceError::CapacityExceeded);
-        }
-        if batch.translucent {
-            return Err(InstanceError::Translucent);
         }
         let start = self.copies.len();
         let accepted = self.accepted_models;
@@ -204,11 +202,19 @@ impl WorldGeometry {
                 origin: instance.origin,
                 transform: instance.transform,
                 tint: instance.tint,
+                color: instance.color,
+                hidden_faces: instance.hidden_faces,
                 light: pack_light(instance.light),
                 overlay: pack_overlay(instance.overlay),
             };
-            if !stage(index, &copy) {
-                self.copies.push(copy);
+            match stage(index, &copy) {
+                Ok(true) => {}
+                Ok(false) => self.copies.push(copy),
+                Err(error) => {
+                    self.copies.truncate(start);
+                    self.accepted_models = accepted;
+                    return Err(error);
+                }
             }
             self.accepted_models += 1;
         }
@@ -338,16 +344,40 @@ impl WorldGeometry {
                     color,
                 }));
         }
-        let (stage, count) = (self.stage as u32, quads.len() as u32);
+        self.join_run(slot, quads.len() as u32, false);
+        Ok(())
+    }
+    /// Queue one quad over the whole view, drawn by the mod pipeline in `slot`, or refuse it with
+    /// no room left. Its corners wait for the renderer, which knows the frame's view; it keeps the
+    /// texture coordinates (0 to 1 from the top left) and the colour (white) given here.
+    pub fn pipeline_screen(&mut self, slot: u32) -> Result<(), PipelineDrawError> {
+        if self.usage().quads >= CAPACITY {
+            return Err(PipelineDrawError::CapacityExceeded);
+        }
+        let uv = [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]];
+        self.pipeline_quads.extend(uv.map(|uv| PipelineVertex {
+            pos: [0.0; 3],
+            uv,
+            color: !0,
+        }));
+        self.join_run(slot, 1, true);
+        Ok(())
+    }
+    /// Count `quads` just queued for the pipeline in `slot` at the current stage: they join the
+    /// last run when it has the same pipeline, stage and kind, to keep the order submitted.
+    fn join_run(&mut self, slot: u32, quads: u32, screen: bool) {
+        let stage = self.stage as u32;
         match self.pipeline_runs.last_mut() {
-            Some(run) if run.slot == slot && run.stage == stage => run.quads += count,
+            Some(run) if run.slot == slot && run.stage == stage && run.screen == screen => {
+                run.quads += quads;
+            }
             _ => self.pipeline_runs.push(PipelineRun {
                 slot,
                 stage,
-                quads: count,
+                quads,
+                screen,
             }),
         }
-        Ok(())
     }
     /// Queue a write of `bytes` from byte `offset` into buffer `buffer` of the mod pipeline in
     /// `slot`, whose buffers have `sizes`, or refuse it whole: no such buffer, past its end, an
@@ -721,7 +751,12 @@ mod tests {
         draw.pipeline_quads(4, &[]).unwrap();
 
         let pipelines = draw.batch().pipelines;
-        let run = |slot, stage, quads| PipelineRun { slot, stage, quads };
+        let run = |slot, stage, quads| PipelineRun {
+            slot,
+            stage,
+            quads,
+            screen: false,
+        };
         assert_eq!(
             pipelines.runs,
             [run(4, 0, 3), run(1, 0, 1), run(4, 0, 1), run(4, 3, 1)]
@@ -777,6 +812,67 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_screen_draw_counts_one_quad_and_keeps_its_stage() {
+        use RenderLevelStage::*;
+        let mut draw = WorldGeometry::default();
+        draw.reset([100.0, 64.0, -5.0], Mat4::IDENTITY, [0.5, 0.5]);
+        let quad = PipelineQuad::spanning(
+            [
+                [100.0, 65.0, -6.0],
+                [100.0, 64.0, -6.0],
+                [101.0, 64.0, -6.0],
+                [101.0, 65.0, -6.0],
+            ],
+            !0,
+        );
+        draw.begin_stage(AfterOpaqueBlocks);
+        draw.pipeline_quads(2, &[quad]).unwrap();
+        draw.pipeline_screen(2).unwrap();
+        draw.pipeline_screen(2).unwrap();
+        draw.begin_stage(AfterTranslucentBlocks);
+        draw.pipeline_screen(2).unwrap();
+        draw.pipeline_quads(2, &[quad]).unwrap();
+
+        let pipelines = draw.batch().pipelines;
+        let run = |stage, quads, screen| PipelineRun {
+            slot: 2,
+            stage,
+            quads,
+            screen,
+        };
+        // A screen draw never joins quads of its pipeline, nor quads a screen draw: the renderer
+        // places a screen run's corners itself.
+        assert_eq!(
+            pipelines.runs,
+            [
+                run(1, 1, false),
+                run(1, 2, true),
+                run(2, 1, true),
+                run(2, 1, false),
+            ]
+        );
+        assert_eq!(draw.usage().quads, 5);
+        // The screen's corners as the pipeline sees them: top left first, front facing, its
+        // texture coordinates 0 to 1 from the top left, in white.
+        let screen = &pipelines.vertices[4..8];
+        assert_eq!(
+            screen.iter().map(|v| v.uv).collect::<Vec<_>>(),
+            [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]]
+        );
+        assert!(screen.iter().all(|v| v.color == !0));
+
+        // One quad of the view's capacity: refused with no room left, and nothing queued.
+        let plain = WorldQuad::new(quad.corners, !0, WorldDepth::Tested);
+        draw.quads(&vec![plain; CAPACITY as usize - 5]).unwrap();
+        assert_eq!(
+            draw.pipeline_screen(2),
+            Err(PipelineDrawError::CapacityExceeded)
+        );
+        assert_eq!(draw.batch().pipelines.runs.len(), 4);
+        assert_eq!(draw.usage().quads, CAPACITY);
+    }
+
     struct NearX;
     impl crate::gfx::Cull for NearX {
         fn intersects(&self, min: glam::Vec3, max: glam::Vec3) -> bool {
@@ -794,7 +890,6 @@ mod tests {
         let batch = ModelBatch {
             slot: 3,
             generation: 9,
-            translucent: false,
             bounds: [[0.0; 3], [1.0; 3]],
         };
         let oversized = vec![ModelInstance::at([f64::NAN; 3], 0); 16_385];
@@ -827,18 +922,6 @@ mod tests {
         assert_eq!(
             draw.submit_model(batch, &[bad], None::<&NearX>, |_| false),
             Err(InstanceError::NonFinite)
-        );
-        assert_eq!(
-            draw.submit_model(
-                ModelBatch {
-                    translucent: true,
-                    ..batch
-                },
-                &[ModelInstance::at([1.0, 0.0, 0.0], 1)],
-                None::<&NearX>,
-                |_| false,
-            ),
-            Err(InstanceError::Translucent)
         );
         assert_eq!(draw.usage(), kept);
         let near = ModelInstance::at([1.0, 2.0, 3.0], 0xFF80_C040);
@@ -884,7 +967,6 @@ mod tests {
         let batch = ModelBatch {
             slot: 7,
             generation: 3,
-            translucent: false,
             bounds: [[0.0; 3], [1.0; 3]],
         };
         let mut draw = WorldGeometry::default();
@@ -936,7 +1018,6 @@ mod tests {
         let batch = ModelBatch {
             slot: 7,
             generation: 3,
-            translucent: false,
             bounds: [[0.0; 3], [1.0; 3]],
         };
         let copy = ModelInstance::at([1.0, 2.0, 3.0], u32::MAX);

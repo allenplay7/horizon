@@ -44,8 +44,14 @@ impl finalize::FinalizeLevel for FinalizeGame<'_, '_> {
         biome_or_plains(self.biome_name(pos))
     }
     fn biome_tag(&self, tag: &str, pos: [i32; 3]) -> bool {
-        self.biome_name(pos)
-            .is_some_and(|b| self.game.res.mob_data().biome_has(tag, &b))
+        self.biome_name(pos).is_some_and(|b| {
+            // The world's tags with its packs' over the game's own; the
+            // resource-level table is the fall-back for a tag they don't define.
+            self.game
+                .spawn_registries()
+                .biome_has(tag, &b)
+                .unwrap_or_else(|| self.game.res.mob_data().biome_has(tag, &b))
+        })
     }
     fn structures_with_piece_at(&self, pos: [i32; 3]) -> Vec<String> {
         self.game.structures_at(pos)
@@ -142,13 +148,23 @@ impl Game<'_> {
     pub(super) fn finalize_halloween(&self) -> bool {
         finalize::is_halloween()
     }
+    /// The world's variant registries (its packs' over the game's own), or the
+    /// game's when no world tables are loaded.
+    pub(in crate::game) fn spawn_registries(
+        &self,
+    ) -> &horizon_client::mobs::finalize::SpawnRegistries {
+        match &self.world_tables {
+            Some(tables) => &tables.spawn_registries,
+            None => self.res.spawn_registries(),
+        }
+    }
     /// The tables a finalizeSpawn `Ctx` borrows: the variant registries, the
     /// enchantments and items its gear rolls need, and `EntityTypes.CAMEL_HUSK`'s
     /// dimensions if the table has the type.
     pub(super) fn finalize_spawn_data(&self) -> finalize::SpawnData<'_> {
         let game = self;
         finalize::SpawnData {
-            registries: game.res.spawn_registries(),
+            registries: game.spawn_registries(),
             enchantments: &world_stations!(game).enchantments,
             items: world_items!(game),
             camel_husk_size: game

@@ -328,6 +328,7 @@ fn packed(id: &str) -> Packed {
         file: PathBuf::new(),
         sha256: String::new(),
         asset: None,
+        _staging: Arc::new(tempfile::tempdir().unwrap()),
         requirements: Vec::new(),
     }
 }
@@ -368,13 +369,134 @@ fn read_release_fixture(
     dir: &Path,
     files: &[(&str, &[u8])],
 ) -> Result<Packed, String> {
-    fetch_release(found, dir, |url| {
+    read_release_for(found, dir, files, None)
+}
+
+fn read_release_for(
+    found: &Resolved,
+    dir: &Path,
+    files: &[(&str, &[u8])],
+    only: Option<&str>,
+) -> Result<Packed, String> {
+    fetch_release(found, dir, only, |url| {
         files
             .iter()
             .find(|(name, _)| url.rsplit('/').next() == Some(*name))
             .map(|(_, bytes)| bytes.to_vec())
             .ok_or_else(|| format!("unexpected download {url}"))
     })
+}
+
+#[test]
+fn release_update_finds_the_installed_id_after_another_native_mod() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let home = dir.join("home");
+    let source = dir.join("source");
+    project(&source, "zoom", SHA);
+    let zoom = pack(&find_mods(&source).unwrap()[0]).unwrap();
+    let wasm = wasm_package();
+    let first = [
+        ("wasm.hmod", wasm.as_slice()),
+        ("zoom.hmod", zoom.as_slice()),
+    ];
+    let release = release_with(&first);
+    let initial = read_release_fixture(&release, dir, &first).unwrap();
+    let old = install(&home, &release, &initial).unwrap();
+
+    project(&source, "keys", SHA);
+    let keys = pack(&find_mods(&source).unwrap()[0]).unwrap();
+    project(&source, "zoom", SHA2);
+    let updated = pack(&find_mods(&source).unwrap()[0]).unwrap();
+    let next = [
+        ("one.hmod", keys.as_slice()),
+        ("two.hmod", updated.as_slice()),
+    ];
+    let mut latest = release_with(&next);
+    latest.tag = Some("v2".into());
+    latest.commit = SHA2.into();
+    assert!(is_update(&old, &latest));
+    let wanted = Some(old.id.as_str());
+    let missing = read_release_for(&release_with(&next[..1]), dir, &next[..1], wanted).unwrap_err();
+    assert!(missing.contains("zoom"), "{missing}");
+    assert_eq!(origin(&home, "zoom"), Some(old.clone()));
+    assert_eq!(
+        fs::read(home.join(INSTALLED).join("zoom.hmod")).unwrap(),
+        zoom
+    );
+
+    let picked = read_release_for(&latest, dir, &next, wanted).unwrap();
+    let new = install(&home, &latest, &picked).unwrap();
+    assert_eq!(new.asset.as_deref(), Some("two.hmod"));
+    assert_eq!(new.tag.as_deref(), Some("v2"));
+    assert_eq!(
+        fs::read(home.join(INSTALLED).join("zoom.hmod")).unwrap(),
+        updated
+    );
+    assert!(!home.join(INSTALLED).join("keys.hmod").exists());
+}
+
+#[test]
+fn another_import_of_the_same_commit_cannot_remove_a_pending_package() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    project(&source, "zoom", SHA);
+    let native = pack(&find_mods(&source).unwrap()[0]).unwrap();
+    let wasm = wasm_package();
+    let files = [
+        ("wasm.hmod", wasm.as_slice()),
+        ("zoom.hmod", native.as_slice()),
+    ];
+    let found = release_with(&files);
+    let shared = root.path().join("imports");
+    let fetch = || read_release_fixture(&found, &shared, &files).unwrap();
+    let pending = fetch();
+    let chosen = vec![pending.clone()];
+    drop(pending);
+    let second = fetch();
+    install(&root.path().join("other"), &found, &second).unwrap();
+    drop(second);
+    assert_eq!(fs::read(&chosen[0].file).unwrap(), native);
+    let cancelled = fetch();
+    drop(cancelled);
+    let home = root.path().join("first");
+    install_planned(&home, &found, &chosen, &Plan::default(), &|_, _| {}).unwrap();
+    assert_eq!(
+        fs::read(home.join(INSTALLED).join("zoom.hmod")).unwrap(),
+        native
+    );
+    drop(chosen);
+    assert_eq!(fs::read_dir(shared).unwrap().count(), 0);
+}
+
+#[test]
+fn a_skipped_asset_must_pass_its_own_crc_even_when_the_release_digest_matches() {
+    use std::io::{Cursor, Write};
+    let root = tempfile::tempdir().unwrap();
+    project(root.path(), "zoom", SHA);
+    let native = pack(&find_mods(root.path()).unwrap()[0]).unwrap();
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("horizon-mod.toml", options).unwrap();
+    zip.write_all(CONTENT.as_bytes()).unwrap();
+    zip.start_file("assets/zoom/lang/en_us.json", options)
+        .unwrap();
+    let payload = br#"{"zoom":"original"}"#;
+    zip.write_all(payload).unwrap();
+    let mut content = zip.finish().unwrap().into_inner();
+    let check = |bytes: &[u8]| {
+        let files = [("content.hmod", bytes), ("zoom.hmod", native.as_slice())];
+        read_release_fixture(&release_with(&files), root.path(), &files)
+    };
+    assert_eq!(check(&content).unwrap().id, "zoom");
+    let offset = content
+        .windows(payload.len())
+        .position(|w| w == payload)
+        .unwrap();
+    content[offset + 10] ^= 1;
+    let error = check(&content).unwrap_err();
+    assert!(error.contains("content.hmod"), "{error}");
 }
 
 #[test]
@@ -487,7 +609,7 @@ fn release_checksum_or_validation_failure_does_not_try_a_later_package() {
     }
 
     let found = release_with(&files);
-    let err = fetch_release(&found, &out, |url| {
+    let err = fetch_release(&found, &out, None, |url| {
         assert!(url.ends_with("/wasm.hmod"));
         Err("download interrupted".into())
     })
@@ -940,6 +1062,7 @@ fn install_planned_rolls_back_registry_enable_and_first_mod_when_second_fails() 
         file: source.join("does-not-exist.hmod"),
         sha256: String::new(),
         asset: None,
+        _staging: Arc::new(tempfile::tempdir().unwrap()),
         requirements: Vec::new(),
     };
     let found = Resolved {

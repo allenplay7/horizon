@@ -9,6 +9,9 @@
 //!
 //! Nothing here runs the mod's code, and nothing here trusts it: the registry has not reviewed it.
 //! Callers show [`WARNING`] and ask first (`--trust-native-code`).
+mod release;
+
+use self::release::fetch_release;
 use crate::backend;
 use crate::browser::java;
 use crate::native_mods::{self, Bundle, INSTALLED};
@@ -17,6 +20,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// What a player is told before a mod from GitHub is installed.
 pub const WARNING: &str = "Not reviewed by the Horizon registry. Native mods run with full access to this computer. Read the source first.";
@@ -388,7 +392,7 @@ impl Origin {
     }
 }
 
-/// Whether `latest` (what [`Origin::follows`] resolves to) is newer than what is installed.
+/// Whether the tracked tag or commit changed. The package ID is checked only after consent.
 pub fn is_update(origin: &Origin, latest: &Resolved) -> bool {
     match (&origin.tag, &latest.tag) {
         (Some(have), Some(new)) => have != new,
@@ -404,6 +408,8 @@ pub struct Packed {
     pub id: String,
     pub version: String,
     pub file: PathBuf,
+    // A pending choice or dependency approval keeps its own files alive across clones.
+    _staging: Arc<tempfile::TempDir>,
     pub sha256: String,
     /// The exact release asset selected, if not packed from a source archive.
     asset: Option<String>,
@@ -437,32 +443,29 @@ fn unique_scratch(name: &str) -> PathBuf {
     scratch(&format!("{name}-{}-{nanos}", std::process::id()))
 }
 
-/// Reads `bytes` as `.hmod`, with the registry's checks, into a file `Packed` names.
+fn staging(root: &Path) -> Result<tempfile::TempDir, String> {
+    fs::create_dir_all(root)
+        .and_then(|()| tempfile::tempdir_in(root))
+        .map_err(|e| format!("{}: {e}", root.display()))
+}
+
+/// Reads `bytes` as `.hmod`, with the registry's checks, into a file owned by this package.
 fn checked(bytes: &[u8], dir: &Path) -> Result<Packed, String> {
     let sum = sha256(bytes);
-    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let file = dir.join(format!("{}.hmod", &sum[..16]));
+    let stage = staging(dir)?;
+    let file = stage.path().join(format!("{}.hmod", &sum[..16]));
     fs::write(&file, bytes).map_err(|e| format!("{}: {e}", file.display()))?;
     let facts = horizon_platform::mod_package::index::inspect(
         &horizon_platform::mod_package::index::Kind::NativeMod,
         &file,
-    )
-    .inspect_err(|_| {
-        let _ = fs::remove_file(&file);
-    })?;
-    let requirements = horizon_platform::mod_package::index::native::Bundle::read(&file)
-        .map(|b| requirements_of(&b.manifest));
-    let requirements = match requirements {
-        Ok(requirements) => requirements,
-        Err(e) => {
-            let _ = fs::remove_file(&file);
-            return Err(e);
-        }
-    };
+    )?;
+    let bundle = horizon_platform::mod_package::index::native::Bundle::read(&file)?;
+    let requirements = requirements_of(&bundle.manifest);
     Ok(Packed {
         id: facts.id.expect("native bundle has an id"),
         version: facts.version.expect("native bundle has a version"),
         file,
+        _staging: Arc::new(stage),
         sha256: sum,
         asset: None,
         requirements,
@@ -521,68 +524,21 @@ fn download(url: &str) -> Result<Vec<u8>, String> {
     Ok(body)
 }
 
-/// Select the first native release package, not just the first file with the shared extension.
-fn fetch_release(
-    found: &Resolved,
-    dir: &Path,
-    mut download: impl FnMut(&str) -> Result<Vec<u8>, String>,
-) -> Result<Packed, String> {
-    for asset in &found.assets {
-        let named = |error: String| {
-            crate::i18n::trf(
-                "{file}: {error}",
-                &[("error", &error), ("file", &asset.name)],
-            )
-        };
-        let bytes = download(&asset.url).map_err(named)?;
-        if let Some(expected) = &asset.sha256 {
-            if sha256(&bytes) != *expected {
-                return Err(crate::i18n::trf(
-                    "{file} does not match the checksum GitHub lists for it.",
-                    &[("file", &asset.name)],
-                ));
-            }
-        }
-        // Only skip a package the shared reader accepts as non-native. A bad download,
-        // checksum or package is an error, not permission to try a different asset or source.
-        let package =
-            horizon_platform::mod_package::Package::read_stream(std::io::Cursor::new(&bytes))
-                .map_err(named)?;
-        if !package.is_native() {
-            // Match index::inspect(Kind::Mod): the archive reader checks the layout and
-            // Wasm, but only Content::read parses the declarations. Never stage a skipped
-            // package as an installation candidate.
-            use std::io::Write;
-            let mut file = tempfile::NamedTempFile::new().map_err(|e| named(e.to_string()))?;
-            file.write_all(&bytes).map_err(|e| named(e.to_string()))?;
-            horizon_platform::mod_package::Content::read(file.path(), &package.manifest)
-                .map_err(named)?;
-            continue;
-        }
-        let mut packed = checked(&bytes, dir).map_err(named)?;
-        packed.asset = Some(asset.name.clone());
-        return Ok(packed);
-    }
-    Err(crate::i18n::trf(
-        "No native .hmod package in {source}. The GitHub importer only installs native mods.",
-        &[("source", &found.label())],
-    ))
-}
-
-/// Downloads what `found` names and checks it: the release's first native `.hmod` (each examined
+/// Downloads what `found` names and checks it: the release's first matching native `.hmod` (each examined
 /// file's SHA-256 compared with GitHub's when it reports one), else the mods of the commit's
 /// archive, each packed. A repository of several source mods gives several `Packed`.
 /// Nothing is installed.
-pub fn fetch(found: &Resolved) -> Result<Vec<Packed>, String> {
-    let dir = scratch(&found.commit);
+pub fn fetch(found: &Resolved, only: Option<&str>) -> Result<Vec<Packed>, String> {
+    let dir = scratch("imports");
     if !found.assets.is_empty() {
-        return Ok(vec![fetch_release(found, &dir, download)?]);
+        return Ok(vec![fetch_release(found, &dir, only, download)?]);
     }
     let url = format!(
         "https://codeload.github.com/{}/{}/tar.gz/{}",
         found.owner, found.repo, found.commit
     );
-    let top = native_mods::unpack_archive(&url, &dir.join("source"), MAX_ARCHIVE)?;
+    let source = staging(&dir)?;
+    let top = native_mods::unpack_archive(&url, &source.path().join("source"), MAX_ARCHIVE)?;
     let mods = find_mods(&top)?;
     if mods.is_empty() {
         return Err(format!(
@@ -590,17 +546,9 @@ pub fn fetch(found: &Resolved) -> Result<Vec<Packed>, String> {
             found.label()
         ));
     }
-    let packed: Result<Vec<Packed>, String> = mods
-        .iter()
+    mods.iter()
         .map(|m| checked(&pack(m)?, &dir).map_err(|e| format!("{}: {e}", m.manifest.id)))
-        .collect();
-    let _ = fs::remove_dir_all(dir.join("source"));
-    packed
-}
-
-/// Deletes what [`fetch`] left for `found` (the files of mods not installed).
-pub fn discard(found: &Resolved) {
-    let _ = fs::remove_dir_all(scratch(&found.commit));
+        .collect()
 }
 
 /// Which of `found` to install: the one named, all of them, or the only one. Several with no

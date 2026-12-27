@@ -19,37 +19,33 @@ impl Binding {
                 enchantments.iter().map(|e| e.name.clone()).collect(),
             ),
         ]);
-        for registry in ["worldgen/biome", "instrument"] {
-            let mut entries = HashMap::new();
-            load_kind(&root.join("data"), registry, &mut entries, overlay)?;
-            overlay_map(overlay, registry, &mut entries);
-            if registry == "worldgen/biome" {
-                match fs::read(root.join("worldgen/biomes.json")) {
-                    Ok(bytes) => {
-                        let bundle: HashMap<String, Value> = serde_json::from_slice(&bytes)?;
-                        for (id, value) in bundle {
-                            entries.entry(id).or_insert(value);
-                        }
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            // A registry a pack's filter emptied is loaded with no entries (`any` and `not`
-            // resolve to none), not missing like one a root has no files for.
-            let emptied = entries.is_empty() && !overlay.hidden.is_empty() && {
-                let mut unfiltered = HashMap::new();
-                load_kind(
-                    &root.join("data"),
-                    registry,
-                    &mut unfiltered,
-                    &PackOverlay::NONE,
-                )?;
-                !unfiltered.is_empty()
-            };
-            if !entries.is_empty() || emptied {
-                universes.insert(registry, entries.into_keys().collect());
-            }
+        if let Some(ids) = load_resources::worldgen_ids(
+            root,
+            overlay,
+            "worldgen/biome",
+            "biomes.json",
+            None,
+        )? {
+            universes.insert("worldgen/biome", ids.into_iter().collect());
+        }
+        let registry = "instrument";
+        let mut entries = HashMap::new();
+        load_kind(&root.join("data"), registry, &mut entries, overlay)?;
+        overlay_map(overlay, registry, &mut entries);
+        // A registry a pack's filter emptied is loaded with no entries (`any` and `not`
+        // resolve to none), unlike one with no source on this root.
+        let emptied = entries.is_empty() && !overlay.hidden.is_empty() && {
+            let mut unfiltered = HashMap::new();
+            load_kind(
+                &root.join("data"),
+                registry,
+                &mut unfiltered,
+                &PackOverlay::NONE,
+            )?;
+            !unfiltered.is_empty()
+        };
+        if !entries.is_empty() || emptied {
+            universes.insert(registry, entries.into_keys().collect());
         }
         for (registry, ids) in &mut universes {
             if matches!(*registry, "worldgen/biome" | "instrument") {

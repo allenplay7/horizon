@@ -751,6 +751,36 @@ fn a_manual_install_for_java_does_not_create_an_instance_identity() {
 }
 
 #[test]
+fn a_registry_pack_copy_cannot_take_over_the_saved_home_or_play() {
+    if ran_in_fresh_home(
+        "instances::tests::a_registry_pack_copy_cannot_take_over_the_saved_home_or_play",
+        "HORIZON_TEST_PACK_COPY_HOME",
+    ) {
+        return;
+    }
+    let game = backend::game_home();
+    player_home(&game);
+    let original = game.join("horizon-packs/cozy");
+    let copy = game.join("horizon-packs/aaa");
+    let id = "pack:cozy";
+    select(id).unwrap();
+    assert_eq!(selected().work, original);
+    put(
+        &copy.join("pack.json"),
+        r#"{"id":"cozy","name":"AAA","version":"1.0.0","sha256":"00","mods":[]}"#,
+    );
+    put(&copy.join("home/saves/Copy/level.dat"), "copy");
+    assert_eq!(selected().work, original);
+    assert_eq!(for_launch_id(id).unwrap().work, original);
+    assert_eq!(for_launch(None).unwrap().work, original);
+    fs::rename(&original, game.join("saved-outside-packs")).unwrap();
+    assert_ne!(selected().work, copy);
+    assert!(for_launch_id(id).is_err());
+    assert!(for_launch(None).is_err());
+    assert_eq!(pack_for_launch(&copy).unwrap().work, copy);
+}
+
+#[test]
 fn pack_play_uses_its_pin_and_refuses_an_unreadable_manifest() {
     if ran_in_fresh_home(
         "instances::tests::pack_play_uses_its_pin_and_refuses_an_unreadable_manifest",

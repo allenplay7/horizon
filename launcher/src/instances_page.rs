@@ -112,7 +112,7 @@ impl Instances {
 pub(super) fn registry_pack_on_home<'a>(list: &'a [Instance], work: &Path) -> Option<&'a Instance> {
     let instance = list
         .iter()
-        .find(|i| i.kind == InstanceKind::Pack && i.work == work)?;
+        .find(|i| i.kind == InstanceKind::Pack && i.work == work && i.matches_home_id(&i.id))?;
     (list.iter().filter(|i| i.id == instance.id).count() == 1).then_some(instance)
 }
 
@@ -135,7 +135,10 @@ impl Launcher {
             .as_deref()
             .unwrap_or(instances::DEFAULT);
         let list = &self.instances.list;
-        list.iter().find(|i| i.id == id).or(list.first())
+        list.iter().find(|i| i.matches_home_id(id)).or_else(|| {
+            // A missing selection must not make a renamed pack copy the Home fallback.
+            list.iter().find(|i| i.matches_home_id(&i.id))
+        })
     }
 
     /// The installed build this instance plays.

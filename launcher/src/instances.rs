@@ -448,6 +448,19 @@ pub struct Instance {
 }
 
 impl Instance {
+    /// Home saves just an ID. For a registry pack that ID names the installer's
+    /// `horizon-packs/<id>` folder, never a copy with the same manifest elsewhere.
+    /// A copy can still be played by its exact folder from Modpacks.
+    pub fn matches_home_id(&self, id: &str) -> bool {
+        self.id == id
+            && match id.strip_prefix("pack:") {
+                Some(key) => {
+                    self.kind == Kind::Pack && self.work.file_name().is_some_and(|name| name == key)
+                }
+                None => self.kind != Kind::Pack,
+            }
+    }
+
     /// Ok when it plays Horizon; for a Java instance, which starts its own game
     /// (`backend::java_game`), that Horizon's options don't apply to it.
     fn horizon(&self) -> Result<(), String> {
@@ -1102,9 +1115,10 @@ pub fn find(query: &str) -> Result<Instance, String> {
 /// The instance with exactly this id, for what already chose one: once it is gone, its id never
 /// means another instance that has it as a name.
 pub fn find_id(id: &str) -> Result<Instance, String> {
-    let mut all = launch_instances()?;
-    let pos = position_of_id(&all, id)?;
-    Ok(all.swap_remove(pos))
+    launch_instances()?
+        .into_iter()
+        .find(|i| i.matches_home_id(id))
+        .ok_or_else(|| instance_unavailable(id))
 }
 
 /// Read saved metadata before launching. A damaged store cannot select an unpinned default.
@@ -1117,7 +1131,7 @@ pub fn for_launch(query: Option<&str>) -> Result<Instance, String> {
             match settings.instance.as_deref() {
                 Some(id) => all
                     .into_iter()
-                    .find(|i| i.id == id)
+                    .find(|i| i.matches_home_id(id))
                     .ok_or_else(|| instance_unavailable(id)),
                 None => {
                     let pos = all.iter().position(|i| i.id == DEFAULT).unwrap_or(0);
@@ -1485,17 +1499,14 @@ pub(crate) fn lock_selected() -> Result<(fs::File, Instance), String> {
 }
 
 pub(crate) fn selected_with(settings: &backend::Settings) -> Instance {
-    let mut all = list();
-    let pos = all
-        .iter()
-        .position(|i| Some(i.id.as_str()) == settings.instance.as_deref())
-        .unwrap_or(0);
-    all.swap_remove(pos)
+    selected_in(&list(), settings).clone()
 }
 
 fn selected_in<'a>(all: &'a [Instance], settings: &backend::Settings) -> &'a Instance {
+    let id = settings.instance.as_deref().unwrap_or(DEFAULT);
     all.iter()
-        .find(|i| Some(i.id.as_str()) == settings.instance.as_deref())
+        .find(|i| i.matches_home_id(id))
+        .or_else(|| all.iter().find(|i| i.matches_home_id(&i.id)))
         .unwrap_or(&all[0])
 }
 

@@ -104,7 +104,12 @@ pub(super) fn bind(
         ids.insert("worldgen/structure", structures);
     }
     // These data-driven registries are not among the holder-set universes.
-    for kind in ["damage_type", "trim_material", "trim_pattern", "jukebox_song"] {
+    for kind in [
+        "damage_type",
+        "trim_material",
+        "trim_pattern",
+        "jukebox_song",
+    ] {
         if let Some(known) = ids.get_mut(kind) {
             known.retain(|name| !overlay.hides_id(kind, name));
         }

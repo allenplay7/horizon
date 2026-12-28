@@ -930,7 +930,10 @@ fn content_id(file: &str) -> Option<String> {
 /// (`tags/<ns>:<registry>/<path>`).
 pub fn hides_content(filter: &PackFilter, key: &str) -> bool {
     for kind in CONTENT_WORLDGEN_KINDS {
-        if let Some(id) = key.strip_prefix(kind).and_then(|rest| rest.strip_prefix('/')) {
+        if let Some(id) = key
+            .strip_prefix(kind)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
             return filter.hides_resource(kind, id, ".json");
         }
     }

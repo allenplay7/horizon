@@ -19,13 +19,9 @@ impl Binding {
                 enchantments.iter().map(|e| e.name.clone()).collect(),
             ),
         ]);
-        if let Some(ids) = load_resources::worldgen_ids(
-            root,
-            overlay,
-            "worldgen/biome",
-            "biomes.json",
-            None,
-        )? {
+        if let Some(ids) =
+            load_resources::worldgen_ids(root, overlay, "worldgen/biome", "biomes.json", None)?
+        {
             universes.insert("worldgen/biome", ids.into_iter().collect());
         }
         let registry = "instrument";

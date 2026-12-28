@@ -3824,12 +3824,24 @@ mod tests {
             "datapacks/lower/pack.mcmeta",
             br#"{"pack":{"description":"lower"}}"#,
         );
+        // Use the filter matcher's supported syntax so this tests pack
+        // precedence rather than the handling of an unsupported pattern.
+        let block: Vec<_> = ["biome", "structure"]
+            .into_iter()
+            .flat_map(|kind| {
+                ["nested/filtered", "nested/replaced", "prepared_hidden"].map(|path| {
+                    json!({
+                        "namespace": "^demo$",
+                        "path": format!(r"^worldgen/{kind}/{path}\.json$"),
+                    })
+                })
+            })
+            .collect();
         write(
             "datapacks/upper/pack.mcmeta",
-            br#"{"pack":{"description":"upper"},"filter":{"block":[{
-                "namespace":"^demo$",
-                "path":"^worldgen/(biome|structure)/(nested/(filtered|replaced)|prepared_hidden)\\.json$"
-            }]}}"#,
+            json!({"pack": {"description": "upper"}, "filter": {"block": block}})
+                .to_string()
+                .as_bytes(),
         );
         write(
             "command-registries.json",
@@ -3881,7 +3893,10 @@ mod tests {
                 text.as_bytes(),
             );
             for name in ["broken", "prepared_broken", "frozen_broken"] {
-                write(&format!("datapacks/upper/data/demo/{kind}/{name}.json"), b"{");
+                write(
+                    &format!("datapacks/upper/data/demo/{kind}/{name}.json"),
+                    b"{",
+                );
             }
             let tag = |name, values| {
                 write(
@@ -3929,9 +3944,11 @@ mod tests {
                 &[],
                 &[],
             );
+            let filters = pack_filters(&stack);
+            assert_eq!(filters.len(), usize::from(upper_enabled));
             let overlay = PackOverlay {
                 files: &overlay_files(&stack, Vec::new()),
-                hidden: &pack_filters(&stack),
+                hidden: &filters,
                 ..PackOverlay::NONE
             };
             let defaults = horizon_world::item_defaults::read(root).unwrap();
@@ -3964,7 +3981,11 @@ mod tests {
         let universe = filtered.tables().get("demo:universe").unwrap();
         assert_eq!(
             universe["pools"][0]["condition"]["predicate"]["biomes"],
-            json!(["demo:nested/replaced", "demo:nested/visible", "minecraft:plains"])
+            json!([
+                "demo:nested/replaced",
+                "demo:nested/visible",
+                "minecraft:plains"
+            ])
         );
     }
 

@@ -6,7 +6,7 @@
 //! file for a tag adds its entries, and `replace` drops what came before.
 //! The prepared bundles are the built-in pack, so the packs above it are
 //! entries that replace or join a bundle's (`GeneratorData::load_with`).
-use horizon_core::identifier::parse_or_keep;
+use horizon_core::{identifier::parse_or_keep, level_id::valid_level_id};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -87,12 +87,13 @@ const KINDS: [(&str, &str); 19] = [
     (WORLD_PRESET_FOLDER, WORLD_PRESETS),
 ];
 /// Tag folders the chunk generator reads, and the tag bundle each joins.
-const TAG_KINDS: [(&str, &str); 7] = [
+const TAG_KINDS: [(&str, &str); 8] = [
     ("tags/block", "block_tags"),
     ("tags/fluid", "fluid_tags"),
     ("tags/worldgen/biome", "biome_tags"),
     ("tags/worldgen/carver", "carver_tags"),
     ("tags/worldgen/feature", FEATURE_TAGS),
+    ("tags/worldgen/structure", "structure_tags"),
     ("tags/worldgen/world_preset", WORLD_PRESET_TAGS),
     (
         "tags/worldgen/flat_level_generator_preset",
@@ -107,9 +108,6 @@ pub const PACK_KINDS: [&str; 5] = [
     "tags",
     "worldgen",
 ];
-
-#[cfg(test)]
-use horizon_core::level_id::valid_level_id;
 
 /// A level a mod registered at startup: a level stem and a dimension type
 /// that sit below every data pack, which can replace either.
@@ -682,6 +680,31 @@ impl WorldgenOverrides {
             .into_iter()
             .flatten()
             .map(|(id, pack, json)| (id.as_str(), pack.as_str(), json.as_str()))
+    }
+    /// The structure tags that bind against the selected structure registry.
+    pub fn structure_tag_ids(&self) -> Vec<String> {
+        use super::tags::{TagDefinitions, TagFile};
+
+        let mut tags = TagDefinitions::default();
+        for (id, pack, json) in self.tags("structure_tags") {
+            if !valid_level_id(id) {
+                continue;
+            }
+            if let Err(error) = TagFile::from_json(json).and_then(|file| tags.add(id, pack, file)) {
+                log::warn!("Horizon: structure tag {id} from {pack} skipped: {error}");
+            }
+        }
+        let structures: BTreeSet<_> = self
+            .entries("structures")
+            .filter(|(id, json)| {
+                valid_level_id(id)
+                    && serde_json::from_str::<Value>(json).is_ok_and(|v| v.is_object())
+            })
+            .map(|(id, _)| id)
+            .collect();
+        tags.build_resources(|id| structures.contains(id).then(|| id.to_owned()))
+            .into_keys()
+            .collect()
     }
     /// Removes the entries of `bundle` that `keep` refuses, returning their ids.
     pub fn retain(&mut self, bundle: &str, mut keep: impl FnMut(&str) -> bool) -> Vec<String> {

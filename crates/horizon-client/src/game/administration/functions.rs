@@ -3882,6 +3882,215 @@ mod tests {
         }
     }
 
+    #[test]
+    fn loot_worldgen_tags_follow_selected_pack_definitions() {
+        use horizon_world::loot::{LootData, LootTags, PackOverlay};
+        use serde_json::json;
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let write = |path: &str, bytes: &[u8]| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        write("items.json", b"{}");
+        write(
+            "datapacks/lower/pack.mcmeta",
+            br#"{"pack":{"description":"lower"}}"#,
+        );
+        // Use the filter matcher's supported syntax so this tests pack
+        // precedence rather than the handling of an unsupported pattern.
+        let block: Vec<_> = ["biome", "structure"]
+            .into_iter()
+            .flat_map(|kind| {
+                ["nested/filtered", "nested/replaced", "prepared_hidden"].map(|path| {
+                    json!({
+                        "namespace": "^demo$",
+                        "path": format!(r"^worldgen/{kind}/{path}\.json$"),
+                    })
+                })
+            })
+            .collect();
+        write(
+            "datapacks/upper/pack.mcmeta",
+            json!({"pack": {"description": "upper"}, "filter": {"block": block}})
+                .to_string()
+                .as_bytes(),
+        );
+        write(
+            "command-registries.json",
+            br#"{"by_registry":{"minecraft:worldgen/structure":{"ids":["demo:frozen","demo:frozen_broken"]}}}"#,
+        );
+        let biome = json!({
+            "has_precipitation": true, "temperature": 0.8, "downfall": 0.4,
+            "effects": {"water_color": 4159204}, "attributes": {},
+            "features": [], "carvers": [], "spawners": {}, "spawn_costs": {}
+        });
+        let structure = json!({
+            "type": "minecraft:swamp_hut", "biomes": "minecraft:plains",
+            "step": "surface_structures", "spawn_overrides": {}
+        });
+        for (kind, bundle, builtin, definition) in [
+            ("worldgen/biome", "biomes", "minecraft:plains", biome),
+            (
+                "worldgen/structure",
+                "structures",
+                "minecraft:swamp_hut",
+                structure,
+            ),
+        ] {
+            let text = definition.to_string();
+            write(
+                &format!("worldgen/{bundle}.json"),
+                json!({
+                    (builtin): text,
+                    "demo:prepared_hidden": text,
+                    "demo:prepared_broken": text,
+                })
+                .to_string()
+                .as_bytes(),
+            );
+            for name in [
+                "nested/visible",
+                "nested/filtered",
+                "nested/replaced",
+                "broken",
+                "Invalid",
+            ] {
+                write(
+                    &format!("datapacks/lower/data/demo/{kind}/{name}.json"),
+                    text.as_bytes(),
+                );
+            }
+            write(
+                &format!("datapacks/upper/data/demo/{kind}/nested/replaced.json"),
+                text.as_bytes(),
+            );
+            for name in ["broken", "prepared_broken", "frozen_broken"] {
+                write(
+                    &format!("datapacks/upper/data/demo/{kind}/{name}.json"),
+                    b"{",
+                );
+            }
+            let tag = |name, values| {
+                write(
+                    &format!("datapacks/lower/data/demo/tags/{kind}/{name}.json"),
+                    json!({"values": values}).to_string().as_bytes(),
+                );
+            };
+            tag(
+                "valid",
+                json!([builtin, "demo:nested/visible", "demo:nested/replaced"]),
+            );
+            tag("required", json!([builtin, "demo:broken"]));
+            tag(
+                "optional",
+                json!([
+                    {"id": "demo:nested/filtered", "required": false},
+                    {"id": "demo:prepared_hidden", "required": false},
+                    {"id": "demo:prepared_broken", "required": false},
+                    {"id": "demo:frozen_broken", "required": false},
+                    {"id": "demo:frozen", "required": false},
+                    builtin
+                ]),
+            );
+        }
+        write(
+            "data/demo/loot_table/universe.json",
+            br#"{"pools":[{"rolls":1,"condition":{"type":"minecraft:location_check",
+                "predicate":{"biomes":{"type":"neoforge:any"}}},
+                "entries":[{"type":"minecraft:item","name":"minecraft:stone"}]}]}"#,
+        );
+        let load = |upper_enabled| {
+            let mut selection = (vec!["vanilla".into(), "file/lower".into()], Vec::new());
+            if upper_enabled {
+                selection.0.push("file/upper".into());
+            } else {
+                selection.1.push("file/upper".into());
+            }
+            let stack = pack_stack_with(
+                root,
+                root,
+                &Default::default(),
+                &Default::default(),
+                Some(&selection),
+                None,
+                &[],
+                &[],
+            );
+            let filters = pack_filters(&stack);
+            assert_eq!(filters.len(), usize::from(upper_enabled));
+            let overlay = PackOverlay {
+                files: &overlay_files(&stack, Vec::new()),
+                hidden: &filters,
+                ..PackOverlay::NONE
+            };
+            let defaults = horizon_world::item_defaults::read(root).unwrap();
+            LootData::load(root, &overlay, &defaults).unwrap()
+        };
+        let lower = load(false);
+        let filtered = load(true);
+        for (kind, builtin) in [
+            ("worldgen/biome", "minecraft:plains"),
+            ("worldgen/structure", "minecraft:swamp_hut"),
+        ] {
+            assert_eq!(
+                lower.members(kind, "demo:required"),
+                [builtin, "demo:broken"]
+            );
+            assert!(filtered.members(kind, "demo:required").is_empty());
+            assert_eq!(
+                filtered.members(kind, "demo:valid"),
+                [builtin, "demo:nested/visible", "demo:nested/replaced"]
+            );
+        }
+        assert_eq!(
+            filtered.members("worldgen/biome", "demo:optional"),
+            ["minecraft:plains"]
+        );
+        assert_eq!(
+            filtered.members("worldgen/structure", "demo:optional"),
+            ["demo:frozen", "minecraft:swamp_hut"]
+        );
+        let universe = filtered.tables().get("demo:universe").unwrap();
+        assert_eq!(
+            universe["pools"][0]["condition"]["predicate"]["biomes"],
+            json!([
+                "demo:nested/replaced",
+                "demo:nested/visible",
+                "minecraft:plains"
+            ])
+        );
+    }
+
+    #[test]
+    fn loot_worldgen_tags_distinguish_empty_and_unavailable_registries() {
+        use horizon_world::loot::{LootData, LootTags, PackOverlay};
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        std::fs::write(root.join("items.json"), "{}").unwrap();
+        let defaults = horizon_world::item_defaults::read(root).unwrap();
+        let files = ["worldgen/biome", "worldgen/structure"].map(|kind| {
+            (
+                format!("tags/demo:{kind}/missing"),
+                vec![br#"{"values":["demo:absent"]}"#.to_vec()],
+            )
+        });
+        let overlay = PackOverlay::new(&files);
+        let unavailable = LootData::load(root, &overlay, &defaults).unwrap();
+        std::fs::create_dir(root.join("worldgen")).unwrap();
+        for bundle in ["biomes", "structures"] {
+            std::fs::write(root.join(format!("worldgen/{bundle}.json")), "{}").unwrap();
+        }
+        let empty = LootData::load(root, &overlay, &defaults).unwrap();
+        for kind in ["worldgen/biome", "worldgen/structure"] {
+            assert_eq!(unavailable.members(kind, "demo:missing"), ["demo:absent"]);
+            assert!(empty.members(kind, "demo:missing").is_empty());
+        }
+    }
+
     /// What a native mod contributes (`native_data_pack_files`) joins the load
     /// the tables are built from, a world's first open and `/reload` alike
     /// (`Game::stage_world_tables` is both), and sits below the world's own

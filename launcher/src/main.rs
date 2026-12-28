@@ -1223,7 +1223,12 @@ mod tests {
             Some(&registry)
         );
         assert!(open(std::slice::from_ref(&registry), &duplicate.work).is_none());
-        assert!(open(&[registry, duplicate], &PathBuf::from("registry/live")).is_none());
+        let copies = [registry, duplicate];
+        assert!(open(&copies, &PathBuf::from("registry/live")).is_none());
+        assert_eq!(
+            other_game_info(&copies, Some("pack:reg-pack")),
+            (Some("Registry Pack"), false)
+        );
         assert_eq!(other_game_info(&instances, None), (None, false));
 
         assert_eq!(

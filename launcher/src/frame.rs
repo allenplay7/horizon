@@ -319,8 +319,17 @@ impl Launcher {
                 FontWeight::SEMIBOLD,
             );
             let current = match i.kind {
-                InstanceKind::Default | InstanceKind::Own | InstanceKind::Pack => {
+                InstanceKind::Default | InstanceKind::Own => {
                     !(on_packs && self.pack_open.is_some()) && selected.as_ref() == Some(&i.id)
+                }
+                InstanceKind::Pack => {
+                    !(on_packs && self.pack_open.is_some())
+                        && selected.as_ref() == Some(&i.id)
+                        && crate::instances_page::registry_pack_on_home(
+                            &self.instances.list,
+                            &i.work,
+                        )
+                        .is_some()
                 }
                 InstanceKind::Port => {
                     on_packs && self.pack_open.as_deref() == Some(&i.id["port:".len()..])

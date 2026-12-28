@@ -175,6 +175,7 @@ impl Launcher {
         if let Some(instance) = registry_pack_on_home(&self.instances.list, work).cloned() {
             self.select_instance(&instance);
             self.go(Page::Play);
+            self.mods_load();
         } else {
             self.show_modpack(None);
         }
@@ -295,7 +296,9 @@ impl Launcher {
                     )
                 }
                 InstanceKind::Pack => (
-                    self.page == Page::Play && selected.as_ref() == Some(&i.id),
+                    self.page == Page::Play
+                        && selected.as_ref() == Some(&i.id)
+                        && registry_pack_on_home(&self.instances.list, &i.work).is_some(),
                     tr("From Horizon's registry").into(),
                 ),
             };

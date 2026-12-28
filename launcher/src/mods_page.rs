@@ -1258,13 +1258,7 @@ impl Launcher {
         }
         if let Some(work) = installed_registry_pack {
             self.reload_instances();
-            if let Some(instance) =
-                crate::instances_page::registry_pack_on_home(&self.instances.list, &work).cloned()
-            {
-                self.select_instance(&instance);
-                self.go(Page::Play);
-                self.mods_load();
-            }
+            self.open_registry_pack_home(&work);
         }
         // `HORIZON_LAUNCHER_PROJECT=<slug>` (with `HORIZON_LAUNCHER_PAGE=mods`): opens that
         // project's page once a search finds it, for screenshots. Once per run, kept in a flag

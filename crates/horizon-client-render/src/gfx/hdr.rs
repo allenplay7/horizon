@@ -175,6 +175,10 @@ impl Output {
             Self::ScRgb => wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
         }
     }
+    pub(super) fn supported(self, caps: &wgpu::SurfaceCapabilities) -> bool {
+        caps.color_spaces(self.format()).contains(self.space())
+    }
+
     fn space(self) -> wgpu::SurfaceColorSpaces {
         match self {
             Self::Pq => wgpu::SurfaceColorSpaces::BT2100_PQ,
@@ -196,7 +200,7 @@ fn pick(caps: &wgpu::SurfaceCapabilities, only: Option<&str>) -> Option<Output> 
         .into_iter()
         .filter(|(_, name)| only.is_none_or(|o| o == *name))
         .map(|(output, _)| output)
-        .find(|o| caps.color_spaces(o.format()).contains(o.space()))
+        .find(|o| o.supported(caps))
 }
 /// The HDR output an offscreen renderer (`--offscreen`) offers: it has no display to ask, so
 /// only the one `HORIZON_HDR_OUTPUT` names, for HDR screenshots without an HDR display.

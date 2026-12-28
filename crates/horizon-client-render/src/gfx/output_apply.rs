@@ -229,10 +229,7 @@ fn poll_display(
 /// What the surface offers now (`offer`), read on the render thread after any display read
 /// there. A reading the reader thread started before this returns may hold the old offer, and
 /// is dropped (`DisplayReader::read_fresh`).
-fn offer_fresh(
-    watch: Option<&mut DisplayWatch>,
-    offer: impl FnOnce() -> Option<Option<hdr::Output>>,
-) -> Option<Option<hdr::Output>> {
+fn offer_fresh<T>(watch: Option<&mut DisplayWatch>, offer: impl FnOnce() -> T) -> T {
     let offered = offer();
     if let Some(reader) = watch.and_then(|watch| watch.reader.as_mut()) {
         reader.read_fresh(Instant::now());
@@ -407,6 +404,19 @@ fn sdr_at_once(presented: Option<hdr::Output>, offered: Option<Option<hdr::Outpu
     presented.is_some() && offered == Some(None)
 }
 
+/// Keep the current encoding only if the destination still accepts its colour space.
+/// An alternative HDR encoding needs its own final pass, built by the next update_output.
+fn handoff(
+    caps: &wgpu::SurfaceCapabilities,
+    mode: wgpu::PresentMode,
+    encoding: Option<hdr::Output>,
+) -> (wgpu::PresentMode, Option<hdr::Output>) {
+    (
+        super::surface_setup::present_mode(&caps.present_modes, Some(mode)),
+        encoding.filter(|output| output.supported(caps)),
+    )
+}
+
 /// The output published once HDR output's swapchain did not configure for `applied` and the
 /// surface, read again, `offered` this. SDR at once (`sdr_at_once`): `present_sdr`, and the
 /// snapshot says SDR on the same frame, so HDR output, the snapshot and the swapchain agree
@@ -446,6 +456,7 @@ impl Renderer {
                 &self.device_lost,
             )
             .is_err();
+            self.configure_failed = self.surface_unconfigured;
         }
     }
 
@@ -648,11 +659,47 @@ impl Renderer {
         surface_config(&self.config, self.hdr.as_ref().map(|hdr| hdr.output))
     }
 
+    /// A resize or surface loss can get ahead of the display watch. Check the destination
+    /// before handing wgpu the previous monitor's format, colour space and present mode.
+    pub(super) fn prepare_window_surface(&mut self) {
+        let Some(surface) = self.surface.as_deref() else {
+            return;
+        };
+        let caps = offer_fresh(self.display.as_mut(), || {
+            surface.get_capabilities(&self.adapter)
+        });
+        if caps.present_modes.is_empty() || caps.formats.is_empty() {
+            // A temporarily unavailable surface tells us nothing about the next display.
+            return;
+        }
+        let current = self.hdr.as_ref().map(|hdr| hdr.output);
+        let (mode, encoding) = handoff(&caps, self.config.present_mode, current);
+        let offered = hdr::output(&caps);
+        if self.output_caps.hdr != offered || self.present_modes != caps.present_modes {
+            self.output_caps.hdr = offered;
+            self.present_modes = caps.present_modes;
+            self.display_fresh = true;
+        }
+        self.config.present_mode = mode;
+        if current != encoding {
+            log::info!(
+                "Horizon renderer: the new display cannot present the current HDR encoding, using SDR"
+            );
+            self.hdr = None;
+            self.drop_hdr_marker();
+            self.output.encoding = None;
+            self.display_fresh = true;
+        }
+    }
+
     /// After a new window surface: what it offers, and an output that failed on the old one
     /// may be tried again. The settings apply again.
     pub(super) fn surface_recreated(&mut self) {
-        let offer = offer(self.surface.as_deref(), &self.adapter);
-        self.output_caps.hdr = offer.unwrap_or(self.output_caps.hdr);
+        // Windows read the offer before configuring the new surface.
+        if !cfg!(windows) {
+            let offer = offer(self.surface.as_deref(), &self.adapter);
+            self.output_caps.hdr = offer.unwrap_or(self.output_caps.hdr);
+        }
         self.display_fresh = true;
         self.output_rejected = None;
         self.start_display_reader();
@@ -715,6 +762,40 @@ mod tests {
     use crate::graphics::{Graphics, HdrMode, Reported};
     use hdr::Output::{Pq, ScRgb};
     use output::tests::{snapshot, window};
+
+    #[test]
+    fn a_new_display_may_keep_the_ten_bit_format_but_lose_pq() {
+        use wgpu::PresentMode::Mailbox;
+        use wgpu::SurfaceColorSpaces as Spaces;
+        use wgpu::TextureFormat::Rgb10a2Unorm;
+
+        let mut caps = wgpu::SurfaceCapabilities {
+            formats: vec![Rgb10a2Unorm],
+            format_capabilities: vec![wgpu::SurfaceFormatCapabilities {
+                format: Rgb10a2Unorm,
+                color_spaces: Spaces::SRGB,
+            }],
+            present_modes: vec![Mailbox],
+            ..Default::default()
+        };
+        assert_eq!(handoff(&caps, Mailbox, Some(Pq)), (Mailbox, None));
+        caps.format_capabilities[0].color_spaces |= Spaces::BT2100_PQ;
+        assert_eq!(handoff(&caps, Mailbox, Some(Pq)), (Mailbox, Some(Pq)));
+        // The handoff itself never enables HDR on an SDR frame.
+        assert_eq!(handoff(&caps, Mailbox, None), (Mailbox, None));
+    }
+
+    #[test]
+    fn a_replacement_sdr_surface_uses_a_mode_it_can_present() {
+        use wgpu::PresentMode::{Fifo, Immediate, Mailbox};
+        let caps = wgpu::SurfaceCapabilities {
+            formats: vec![wgpu::TextureFormat::Bgra8Unorm],
+            present_modes: vec![Fifo, Immediate],
+            ..Default::default()
+        };
+        assert_eq!(handoff(&caps, Mailbox, None), (Fifo, None));
+        assert_eq!(handoff(&caps, Immediate, None), (Immediate, None));
+    }
 
     /// Only direct scanout (a Wayland window) keeps more images, and only in the modes that
     /// show the newest frame: elsewhere 6 ahead piles submissions on the GPU and lost the
@@ -943,7 +1024,7 @@ mod tests {
         };
         // Strictly before the cutoff: two `Instant::now()` in a row can be equal.
         let before = Instant::now() - std::time::Duration::from_secs(1);
-        let offered = offer_fresh(Some(&mut watch), || Some(None));
+        let offered = offer_fresh(Some(&mut watch), || Some(None::<hdr::Output>));
         caps.hdr = offered.flatten();
         hand.send((reading, Some(Some(Pq)), before)).unwrap();
         let now = Instant::now();

@@ -23,6 +23,29 @@ pub(super) const MEMORY_HINTS: wgpu::MemoryHints = wgpu::MemoryHints::Manual {
     suballocated_device_memory_block_size: 4 << 20..16 << 20,
 };
 
+/// The mode to use on a new surface or after a display change.
+pub(super) fn present_mode(
+    modes: &[wgpu::PresentMode],
+    keep_mode: Option<wgpu::PresentMode>,
+) -> wgpu::PresentMode {
+    // Never configure a mode the surface does not offer: on a surface
+    // with neither Mailbox nor Fifo that forced Fifo and failed the setup
+    // on this adapter (#21436).
+    keep_mode
+        .filter(|mode| modes.contains(mode))
+        .or_else(|| {
+            [
+                wgpu::PresentMode::Mailbox,
+                wgpu::PresentMode::Fifo,
+                wgpu::PresentMode::Immediate,
+            ]
+            .into_iter()
+            .find(|mode| modes.contains(mode))
+        })
+        .or_else(|| modes.first().copied())
+        .unwrap_or(wgpu::PresentMode::Fifo)
+}
+
 /// Sets the window surface up on `device`: the swapchain format (`surface_format`), the
 /// copies screenshots and frame generation make, Mailbox when the surface offers it
 /// (`keep_mode`, a replaced renderer's mode, first), and how many frames the swapchain may
@@ -67,22 +90,7 @@ pub(super) fn set_up_surface(
     if caps.usages.contains(wgpu::TextureUsages::COPY_DST) {
         config.usage |= wgpu::TextureUsages::COPY_DST;
     }
-    // Never configure a mode the surface does not offer: on a surface
-    // with neither Mailbox nor Fifo that forced Fifo and failed the setup
-    // on this adapter (#21436).
-    config.present_mode = keep_mode
-        .filter(|mode| caps.present_modes.contains(mode))
-        .or_else(|| {
-            [
-                wgpu::PresentMode::Mailbox,
-                wgpu::PresentMode::Fifo,
-                wgpu::PresentMode::Immediate,
-            ]
-            .into_iter()
-            .find(|mode| caps.present_modes.contains(mode))
-        })
-        .or_else(|| caps.present_modes.first().copied())
-        .unwrap_or(wgpu::PresentMode::Fifo);
+    config.present_mode = present_mode(&caps.present_modes, keep_mode);
     config.desired_maximum_frame_latency =
         super::output_apply::frame_latency(config.present_mode, direct_scanout);
     if log_step {

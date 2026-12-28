@@ -6904,21 +6904,13 @@ impl Renderer {
             Some(surface) => surface,
             None => self.instance.create_surface(self.window.clone())?,
         };
-        let configured = Self::configure(
-            &self.device,
-            &surface,
-            &self.surface_config(),
-            self.hdr.as_ref(),
-            window_on_wayland(&self.window),
-            &self.device_lost,
-        );
-        if let Err(e) = &configured {
+        self.surface = Some(Arc::new(surface));
+        self.surface_unconfigured = true;
+        if let Err(e) = self.configure_window_surface() {
             log::warn!(
                 "Horizon renderer: the new window surface did not configure ({e}); retrying"
             );
         }
-        self.surface_unconfigured = configured.is_err();
-        self.surface = Some(Arc::new(surface));
         self.surface_recreated();
         Ok(())
     }
@@ -7361,6 +7353,33 @@ impl Renderer {
         surface_setup::log_configured(config, None);
         Ok(())
     }
+    /// Reattach, resize and retry all use the same output. The caller has stopped
+    /// frame generation and waited for the old presentation to finish.
+    fn configure_window_surface(&mut self) -> std::result::Result<(), String> {
+        // Windows can withdraw HDR between display polls. Check a replacement or a
+        // failed surface even in SDR, but avoid an extra query on plain SDR resizes.
+        if cfg!(windows)
+            && (self.hdr.is_some() || self.surface_unconfigured || self.configure_failed)
+        {
+            self.prepare_window_surface();
+        }
+        let Some(surface) = &self.surface else {
+            return Ok(());
+        };
+        let result = Self::configure(
+            &self.device,
+            surface,
+            &self.surface_config(),
+            self.hdr.as_ref(),
+            window_on_wayland(&self.window),
+            &self.device_lost,
+        );
+        self.configure_failed = result.is_err();
+        if result.is_ok() {
+            self.surface_unconfigured = false;
+        }
+        result
+    }
     /// Configures the window surface again. One that fails is still the one
     /// wgpu configured before, which acquisition reports as a validation error.
     fn configure_surface(&mut self) {
@@ -7371,19 +7390,7 @@ impl Renderer {
         }
         // The submit thread may still present to the old swapchain.
         self.queue.wait();
-        let Some(surface) = &self.surface else {
-            return;
-        };
-        let configured = Self::configure(
-            &self.device,
-            surface,
-            &self.surface_config(),
-            self.hdr.as_ref(),
-            window_on_wayland(&self.window),
-            &self.device_lost,
-        );
-        self.configure_failed = configured.is_err();
-        if let Err(e) = configured {
+        if let Err(e) = self.configure_window_surface() {
             log::warn!("Horizon renderer: the window surface did not configure ({e})");
             self.frame_gen.refused = true;
             self.surface_refused();
@@ -8507,9 +8514,7 @@ impl Renderer {
             startup_step(format_args!("acquiring the first frame"));
             self.first_frame = FirstFrame::Submit;
         }
-        if self.surface_unconfigured
-            && let Some(surface) = &self.surface
-        {
+        if self.surface_unconfigured && self.surface.is_some() {
             // Acquiring from it would panic: configure it again, or skip the
             // frame. A lost device never configures it.
             if self.device_lost.load(std::sync::atomic::Ordering::Relaxed) {
@@ -8519,19 +8524,10 @@ impl Renderer {
             if self.frame_gen.surface_busy() {
                 return self.refuse(NotDrawn::AcquireTimeout);
             }
-            if Self::configure(
-                &self.device,
-                surface,
-                &self.surface_config(),
-                self.hdr.as_ref(),
-                window_on_wayland(&self.window),
-                &self.device_lost,
-            )
-            .is_err()
-            {
+            self.queue.wait();
+            if self.configure_window_surface().is_err() {
                 return self.refuse(NotDrawn::Unconfigured);
             }
-            self.surface_unconfigured = false;
         }
         laps.lap("r_prepare");
         // Frame generation: its present thread acquires and presents, this frame draws

@@ -781,6 +781,39 @@ fn a_registry_pack_copy_cannot_take_over_the_saved_home_or_play() {
 }
 
 #[test]
+fn a_copy_is_not_the_fallback_when_the_default_is_hidden() {
+    if ran_in_fresh_home(
+        "instances::tests::a_copy_is_not_the_fallback_when_the_default_is_hidden",
+        "HORIZON_TEST_COPY_FALLBACK",
+    ) {
+        return;
+    }
+    let game = backend::game_home();
+    let packs = game.join("horizon-packs");
+    for (folder, name) in [("aaa", "AAA"), ("cozy", "Cozy")] {
+        put(
+            &packs.join(folder).join("pack.json"),
+            &format!(
+                r#"{{"id":"cozy","name":"{name}","version":"1.0.0","sha256":"00","mods":[]}}"#
+            ),
+        );
+        put(&packs.join(folder).join("home/options.txt"), "");
+    }
+    delete(DEFAULT).unwrap();
+    select_id(None).unwrap();
+    assert_eq!(selected().work, packs.join("cozy"));
+    assert_eq!(for_launch(None).unwrap().work, packs.join("cozy"));
+    fs::rename(packs.join("cozy"), game.join("outside")).unwrap();
+    assert_eq!(selected().id, DEFAULT);
+    assert_eq!(for_launch(None).unwrap().id, DEFAULT);
+    assert!(delete(DEFAULT).is_err());
+    assert_eq!(
+        pack_for_launch(&packs.join("aaa")).unwrap().work,
+        packs.join("aaa")
+    );
+}
+
+#[test]
 fn pack_play_uses_its_pin_and_refuses_an_unreadable_manifest() {
     if ran_in_fresh_home(
         "instances::tests::pack_play_uses_its_pin_and_refuses_an_unreadable_manifest",

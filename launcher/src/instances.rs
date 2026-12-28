@@ -732,8 +732,14 @@ fn list_with_packs(
     ports: Vec<modpacks::Listed>,
     packs: Vec<registry_pack::Installed>,
 ) -> Vec<Instance> {
-    let show_default =
-        !store.default_hidden || (own.is_empty() && ports.is_empty() && packs.is_empty());
+    // A copy can be played by folder but cannot replace Home if the last
+    // selectable instance disappears while the default is hidden.
+    let show_default = !store.default_hidden
+        || (own.is_empty()
+            && ports.is_empty()
+            && !packs
+                .iter()
+                .any(|p| p.work.file_name().is_some_and(|name| name == p.id.as_str())));
     // Once nothing else is left the default is back for good, however the last one went.
     if show_default {
         store.default_hidden = false;
@@ -1123,7 +1129,7 @@ pub fn find_id(id: &str) -> Result<Instance, String> {
 
 /// Read saved metadata before launching. A damaged store cannot select an unpinned default.
 pub fn for_launch(query: Option<&str>) -> Result<Instance, String> {
-    let mut all = launch_instances()?;
+    let all = launch_instances()?;
     let instance = match query {
         Some(query) => take_in(all, query),
         None => {
@@ -1133,14 +1139,12 @@ pub fn for_launch(query: Option<&str>) -> Result<Instance, String> {
                     .into_iter()
                     .find(|i| i.matches_home_id(id))
                     .ok_or_else(|| instance_unavailable(id)),
-                None => {
-                    let pos = all.iter().position(|i| i.id == DEFAULT).unwrap_or(0);
-                    if pos < all.len() {
-                        Ok(all.swap_remove(pos))
-                    } else {
-                        Err(instance_unavailable(DEFAULT))
-                    }
-                }
+                // The default is first when visible. Otherwise use the same
+                // fallback as Home, skipping any copy that sorts first.
+                None => all
+                    .into_iter()
+                    .find(|i| i.matches_home_id(&i.id))
+                    .ok_or_else(|| instance_unavailable(DEFAULT)),
             }
         }
     }?;
@@ -1432,7 +1436,7 @@ fn delete_in(
     }
     let instance = all.swap_remove(pos);
     if instance.kind == Kind::Default {
-        if remaining_count == 0 {
+        if !all.iter().any(|i| i.matches_home_id(&i.id)) {
             return Err(crate::i18n::trf(
                 "{name} is your only instance: create another instance before removing it.",
                 &[("name", &instance.name)],

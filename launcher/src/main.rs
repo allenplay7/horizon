@@ -1224,7 +1224,13 @@ mod tests {
         );
         assert!(open(std::slice::from_ref(&registry), &duplicate.work).is_none());
         assert!(open(std::slice::from_ref(&duplicate), &duplicate.work).is_none());
+        let play = super::glass_palette::play_target;
+        let id = registry.id.as_str();
+        assert_eq!(play(&instances, id, &registry.work), Some(&registry));
+        assert!(play(&instances, id, &duplicate.work).is_none());
         let copies = [registry, duplicate];
+        assert!(play(&copies, &copies[0].id, &copies[0].work).is_none());
+        assert!(play(&copies[1..], &copies[0].id, &copies[0].work).is_none());
         assert!(open(&copies, &PathBuf::from("registry/reg-pack")).is_none());
         assert_eq!(
             other_game_info(&copies, Some("pack:reg-pack")),

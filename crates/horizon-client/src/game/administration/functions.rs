@@ -1178,7 +1178,8 @@ fn sync_structure_tag_suggestions(
                     })
                 })
             {
-                let bytes = horizon_core::prepared_files::read(&data.join(path)).unwrap_or_default();
+                let bytes =
+                    horizon_core::prepared_files::read(&data.join(path)).unwrap_or_default();
                 files.insert(name, Resource::bytes(bytes));
             }
         }
@@ -2392,7 +2393,9 @@ mod tests {
             ResourceSource::indexed(
                 files
                     .iter()
-                    .map(|(path, text)| (path.to_string(), Resource::bytes(text.as_bytes().to_vec())))
+                    .map(|(path, text)| {
+                        (path.to_string(), Resource::bytes(text.as_bytes().to_vec()))
+                    })
                     .collect(),
             ),
         )
@@ -2562,10 +2565,7 @@ mod tests {
         stack.builtin = None;
         sync_structure_tag_suggestions(&mut registries, &stack, resources.path());
         registries.fill_from_exported(&export);
-        assert_eq!(
-            structure_tag_suggestions(&registries, "#"),
-            ["#demo:empty"]
-        );
+        assert_eq!(structure_tag_suggestions(&registries, "#"), ["#demo:empty"]);
     }
 
     /// `DataPackCommand`'s inserters edit the whole selected list, the

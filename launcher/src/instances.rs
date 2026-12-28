@@ -1750,7 +1750,15 @@ fn absorb_held_selection_in(
 }
 
 pub fn select(query: &str) -> Result<Instance, String> {
-    let instance = find(query)?;
+    let instance = if query.starts_with("pack:") {
+        find_id(query)?
+    } else {
+        find(query)?
+    };
+    // A copy chosen by name cannot be saved by ID without redirecting Home.
+    if !instance.matches_home_id(&instance.id) {
+        return Err(instance_unavailable(query));
+    }
     let mut settings = settings_to_change()?;
     settings.instance = (instance.kind != Kind::Default).then(|| instance.id.clone());
     settings.save()?;

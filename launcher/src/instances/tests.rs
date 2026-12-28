@@ -771,10 +771,13 @@ fn a_registry_pack_copy_cannot_take_over_the_saved_home_or_play() {
     );
     put(&copy.join("home/saves/Copy/level.dat"), "copy");
     assert_eq!(selected().work, original);
+    assert_eq!(select(id).unwrap().work, original);
+    assert!(select("AAA").is_err());
     assert_eq!(for_launch_id(id).unwrap().work, original);
     assert_eq!(for_launch(None).unwrap().work, original);
     fs::rename(&original, game.join("saved-outside-packs")).unwrap();
     assert_ne!(selected().work, copy);
+    assert!(select(id).is_err());
     assert!(for_launch_id(id).is_err());
     assert!(for_launch(None).is_err());
     assert_eq!(pack_for_launch(&copy).unwrap().work, copy);

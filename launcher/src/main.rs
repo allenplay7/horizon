@@ -1209,9 +1209,21 @@ mod tests {
         );
         assert_eq!(
             other_game_info(&instances, Some("pack:reg-pack")),
-            (Some("Registry Pack"), false)
+            (Some("Registry Pack"), true)
         );
         assert_eq!(other_game_info(&instances, Some("deleted")), (None, false));
+
+        let mut registry = instances[4].clone();
+        registry.work = PathBuf::from("registry/live");
+        let mut duplicate = registry.clone();
+        duplicate.work = PathBuf::from("untouched/copy");
+        let open = super::instances_page::registry_pack_on_home;
+        assert_eq!(
+            open(std::slice::from_ref(&registry), &registry.work),
+            Some(&registry)
+        );
+        assert!(open(std::slice::from_ref(&registry), &duplicate.work).is_none());
+        assert!(open(&[registry, duplicate], &PathBuf::from("registry/live")).is_none());
         assert_eq!(other_game_info(&instances, None), (None, false));
 
         assert_eq!(

@@ -822,7 +822,7 @@ pub(crate) fn other_game_info<'a>(
     let name = Some(instance.name.trim()).filter(|s| !s.is_empty());
     let has_home = matches!(
         instance.kind,
-        instances::Kind::Default | instances::Kind::Own
+        instances::Kind::Default | instances::Kind::Own | instances::Kind::Pack
     );
     (name, has_home)
 }

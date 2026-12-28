@@ -106,7 +106,11 @@ impl Launcher {
             .map_or_else(|| "Horizon".to_owned(), |i| i.name.clone());
         let mut all = Vec::new();
         for i in &self.instances.list {
-            if matches!(i.kind, InstanceKind::Default | InstanceKind::Own) {
+            if matches!(i.kind, InstanceKind::Default | InstanceKind::Own)
+                || (i.kind == InstanceKind::Pack
+                    && crate::instances_page::registry_pack_on_home(&self.instances.list, &i.work)
+                        .is_some())
+            {
                 all.push(Command {
                     label: trf("Play {name}", &[("name", &i.name)]),
                     hint: tr("Instance").to_string(),

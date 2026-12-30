@@ -371,8 +371,9 @@ impl Registries {
                 continue;
             }
             if let Some(own) = self.by_registry.get_mut(name) {
-                // The world's damage types join before the export is read on its first open.
-                if own.tags.is_empty() {
+                // An empty structure tag list can be the active world's
+                // result after filtering; keep it across registry rebuilds.
+                if name != "minecraft:worldgen/structure" && own.tags.is_empty() {
                     own.tags.clone_from(&ids.tags);
                 }
                 continue;

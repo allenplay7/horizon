@@ -1123,16 +1123,7 @@ impl Game<'_> {
             }
         }
         entry.tags.sort();
-        let entry = reg
-            .by_registry
-            .entry("minecraft:worldgen/structure".to_owned())
-            .or_default();
-        for (id, _, _) in overrides.tags("structure_tags") {
-            if !entry.tags.contains(&id.to_owned()) {
-                entry.tags.push(id.to_owned());
-            }
-        }
-        entry.tags.sort();
+        sync_structure_tag_suggestions(reg, stack, &self.options.resources);
     }
 
     fn sync_schedule_registry(&mut self) {
@@ -1169,6 +1160,83 @@ impl Game<'_> {
             log::warn!("{}: cannot save scheduled events: {error}", path.display());
         }
     }
+}
+
+/// Rebuild the structure tag suggestions in selected pack order, including
+/// the built-in pack at its current position. A filtered or absent tag
+/// consequently leaves the registry on reload.
+fn sync_structure_tag_suggestions(
+    registries: &mut horizon_client_core::registries::Registries,
+    stack: &PackStack,
+    resources: &std::path::Path,
+) {
+    const KINDS: [&str; 2] = ["tags/worldgen/structure", "worldgen/structure"];
+
+    let (mut packs, above) = stack.enabled_split();
+    let prepared;
+    if let Some(builtin) = &stack.builtin {
+        // Folder-backed sources can read prepared files but list only loose
+        // ones; some roots keep the structures only in the prepared bundle.
+        let listed = builtin.list_kinds(&KINDS);
+        let data = resources.join("data");
+        let mut files = BTreeMap::new();
+        for path in horizon_core::prepared_files::files_under(&data)
+            .into_iter()
+            .flatten()
+        {
+            let name = format!("data/{path}");
+            if !listed.contains(&name)
+                && path.split_once('/').is_some_and(|(_, relative)| {
+                    KINDS.iter().any(|&kind| {
+                        relative
+                            .strip_prefix(kind)
+                            .is_some_and(|path| path.starts_with('/') && path.ends_with(".json"))
+                    })
+                })
+            {
+                let bytes =
+                    horizon_core::prepared_files::read(&data.join(path)).unwrap_or_default();
+                files.insert(name, Resource::bytes(bytes));
+            }
+        }
+        let bundled = std::fs::read(resources.join("worldgen/structures.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, String>>(&bytes).ok())
+            .unwrap_or_default();
+        for (id, json) in bundled {
+            if let Some((namespace, path)) = id.split_once(':') {
+                let name = format!("data/{namespace}/worldgen/structure/{path}.json");
+                if !listed.contains(&name) {
+                    files
+                        .entry(name)
+                        .or_insert_with(|| Resource::bytes(json.into_bytes()));
+                }
+            }
+        }
+        prepared = DataPack::from_source(builtin.id.clone(), ResourceSource::indexed(files));
+        packs.extend([&prepared, builtin]);
+    } else {
+        packs.push(&stack.content);
+    }
+    packs.extend(above);
+    let (files, _) = datapack::layered_pack_files(&packs, &KINDS);
+    let mut overrides = horizon_world::worldgen::overrides::WorldgenOverrides::default();
+    for (pack, file) in files {
+        // Keep an unreadable winning definition in the stack so it cannot
+        // make a lower structure supply a tag member.
+        overrides.add_file(&pack.id, &file, || {
+            let json = pack
+                .read(&file)
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .unwrap_or_default();
+            Some(json)
+        });
+    }
+    registries
+        .by_registry
+        .entry("minecraft:worldgen/structure".into())
+        .or_default()
+        .tags = overrides.structure_tag_ids();
 }
 
 impl TimerQueue {
@@ -2334,6 +2402,212 @@ impl Game<'_> {
 mod tests {
     use super::*;
     use crate::game::native_entity_refs::tests::with_game;
+
+    fn structure_fixture_pack(id: &str, files: &[(&str, &str)]) -> DataPack {
+        DataPack::from_source(
+            id.into(),
+            ResourceSource::indexed(
+                files
+                    .iter()
+                    .map(|(path, text)| {
+                        (path.to_string(), Resource::bytes(text.as_bytes().to_vec()))
+                    })
+                    .collect(),
+            ),
+        )
+    }
+
+    fn structure_tag_suggestions(
+        registries: &horizon_client_core::registries::Registries,
+        prefix: &str,
+    ) -> Vec<String> {
+        let dispatcher = horizon_client::command::vanilla::build();
+        let input = format!("locate structure {prefix}");
+        let parse = dispatcher.parse(&input, registries);
+        dispatcher
+            .client_suggestions(&parse, input.len(), registries)
+            .1
+            .into_iter()
+            .map(|suggestion| suggestion.text)
+            .collect()
+    }
+
+    #[test]
+    fn structure_tag_suggestions_bind_nested_tags_and_skip_invalid_definitions() {
+        let resources = tempfile::tempdir().unwrap();
+        let worldgen = resources.path().join("worldgen");
+        std::fs::create_dir(&worldgen).unwrap();
+        std::fs::write(
+            worldgen.join("structures.json"),
+            r#"{"minecraft:swamp_hut":"{}"}"#,
+        )
+        .unwrap();
+        let pack = structure_fixture_pack(
+            "file/demo",
+            &[
+                (
+                    "data/demo/tags/worldgen/structure/group/huts.json",
+                    r#"{"values":["minecraft:swamp_hut"]}"#,
+                ),
+                (
+                    "data/demo/tags/worldgen/structure/group/nested.json",
+                    r##"{"values":["#demo:group/huts",{"id":"#demo:missing","required":false}]}"##,
+                ),
+                (
+                    "data/demo/tags/worldgen/structure/group/missing.json",
+                    r##"{"values":["#demo:missing"]}"##,
+                ),
+                (
+                    "data/demo/tags/worldgen/structure/group/codec_error.json",
+                    r#"{"values":[false]}"#,
+                ),
+                (
+                    "data/demo/tags/worldgen/structure/group/codec_nested.json",
+                    r##"{"values":["#demo:group/codec_error"]}"##,
+                ),
+                (
+                    "data/demo/tags/worldgen/structure/group/malformed.json",
+                    "{",
+                ),
+                (
+                    "data/demo/tags/worldgen/structure/group/malformed_ref.json",
+                    r##"{"values":["#demo:group/malformed"]}"##,
+                ),
+                (
+                    "data/demo/tags/worldgen/structure/group/broken.json",
+                    r#"{"values":["demo:broken"]}"#,
+                ),
+                (
+                    "data/demo/tags/worldgen/structure/group/Bad.json",
+                    r#"{"values":[]}"#,
+                ),
+                ("data/demo/worldgen/structure/broken.json", "{"),
+            ],
+        );
+        let broken_override = structure_fixture_pack(
+            "file/broken-override",
+            &[
+                (
+                    "data/demo/tags/worldgen/structure/group/huts.json",
+                    r#"{"replace":true,"values":[false]}"#,
+                ),
+                (
+                    "data/demo/tags/worldgen/structure/group/missing.json",
+                    r#"{"replace":true,"values":[false]}"#,
+                ),
+            ],
+        );
+        let stack = PackStack {
+            builtin: Some(structure_fixture_pack("vanilla", &[])),
+            content: structure_fixture_pack("horizon-content", &[]),
+            packs: vec![Arc::new(pack), Arc::new(broken_override)],
+            enabled: vec!["file/demo".into(), "file/broken-override".into()],
+            below_vanilla: 0,
+            feature_flags: Box::default(),
+            tags: Default::default(),
+            skipped_recipes: Default::default(),
+            skipped_files: Default::default(),
+            prepared: Default::default(),
+        };
+        let mut registries = horizon_client_core::registries::Registries {
+            permission: 4,
+            ..Default::default()
+        };
+        sync_structure_tag_suggestions(&mut registries, &stack, resources.path());
+        assert_eq!(
+            structure_tag_suggestions(&registries, "#demo:"),
+            [
+                "#demo:group/codec_error",
+                "#demo:group/codec_nested",
+                "#demo:group/huts",
+                "#demo:group/nested",
+            ]
+        );
+    }
+
+    #[test]
+    fn structure_tag_suggestions_follow_pack_order_and_replace_on_reload() {
+        let resources = tempfile::tempdir().unwrap();
+        let builtin = structure_fixture_pack(
+            "vanilla",
+            &[
+                ("data/minecraft/worldgen/structure/swamp_hut.json", "{}"),
+                (
+                    "data/minecraft/tags/worldgen/structure/huts.json",
+                    r#"{"values":["minecraft:swamp_hut"]}"#,
+                ),
+            ],
+        );
+        let lower = structure_fixture_pack(
+            "file/lower",
+            &[(
+                "data/demo/tags/worldgen/structure/all_huts.json",
+                r##"{"values":["#minecraft:huts"]}"##,
+            )],
+        );
+        let upper = structure_fixture_pack(
+            "file/upper",
+            &[(
+                "pack.mcmeta",
+                r#"{"filter":{"block":[{"namespace":"^minecraft$",
+                    "path":"^tags/worldgen/structure/huts\\.json$"}]}}"#,
+            )],
+        );
+        let content = structure_fixture_pack(
+            "horizon-content",
+            &[(
+                "data/demo/tags/worldgen/structure/empty.json",
+                r#"{"values":[]}"#,
+            )],
+        );
+        let mut stack = PackStack {
+            builtin: Some(builtin),
+            content,
+            packs: vec![Arc::new(lower), Arc::new(upper)],
+            enabled: vec!["file/upper".into(), "file/lower".into()],
+            below_vanilla: 1,
+            feature_flags: Box::default(),
+            tags: Default::default(),
+            skipped_recipes: Default::default(),
+            skipped_files: Default::default(),
+            prepared: Default::default(),
+        };
+        let mut registries = horizon_client_core::registries::Registries {
+            permission: 4,
+            ..Default::default()
+        };
+        let export = horizon_client_core::registries::Registries::from_export(&serde_json::json!({
+            "by_registry": {
+                "minecraft:worldgen/structure": {
+                    "ids": ["minecraft:swamp_hut"],
+                    "tags": ["minecraft:huts"]
+                }
+            }
+        }));
+        registries.fill_from_exported(&export);
+        sync_structure_tag_suggestions(&mut registries, &stack, resources.path());
+        assert_eq!(
+            structure_tag_suggestions(&registries, "#"),
+            ["#demo:all_huts", "#minecraft:huts"]
+        );
+
+        stack.below_vanilla = 0;
+        sync_structure_tag_suggestions(&mut registries, &stack, resources.path());
+        registries.fill_from_exported(&export);
+        assert!(structure_tag_suggestions(&registries, "#").is_empty());
+
+        stack.enabled.clear();
+        sync_structure_tag_suggestions(&mut registries, &stack, resources.path());
+        assert_eq!(
+            structure_tag_suggestions(&registries, "#"),
+            ["#minecraft:huts"]
+        );
+
+        stack.builtin = None;
+        sync_structure_tag_suggestions(&mut registries, &stack, resources.path());
+        registries.fill_from_exported(&export);
+        assert_eq!(structure_tag_suggestions(&registries, "#"), ["#demo:empty"]);
+    }
 
     /// `DataPackCommand`'s inserters edit the whole selected list, the
     /// built-in pack included: `first` and `before vanilla` put a pack under

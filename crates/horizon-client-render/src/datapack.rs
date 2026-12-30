@@ -883,18 +883,23 @@ const CONTENT_KINDS: &[&str] = &[
     "world_clock",
 ];
 
-/// `<kind-dir>/<ns>:<path>` for a pack file the content tables read (entries in
-/// [`CONTENT_KINDS`], [`MOB_VARIANT_KINDS`], and `tags/<sub>/`, where the id
-/// keeps the sub path so a nested tag kind stays addressable).
+const CONTENT_WORLDGEN_KINDS: [&str; 3] = [
+    "worldgen/biome",
+    "worldgen/block_state_provider",
+    "worldgen/structure",
+];
+
+/// `<kind-dir>/<ns>:<path>` for a pack file the content tables read. The
+/// kind includes the worldgen subdirectory, and tags keep it in their path.
 fn content_id(file: &str) -> Option<String> {
     let rest = file.strip_prefix("data/")?;
     let (ns, rest) = rest.split_once('/')?;
     let (kind, rest) = rest.split_once('/')?;
     if kind == "worldgen" {
-        let path = rest
-            .strip_prefix("block_state_provider/")?
-            .strip_suffix(".json")?;
-        return Some(format!("worldgen/block_state_provider/{ns}:{path}"));
+        return CONTENT_WORLDGEN_KINDS.iter().find_map(|kind| {
+            let id = resource_id(file, kind, ".json")?;
+            Some(format!("{kind}/{id}"))
+        });
     }
     // A tag id is `{ns}:{path-under-tags}` (`tags/worldgen/biome/
     // test:sub/mytag`), the whole path after the namespace, so nested
@@ -910,8 +915,13 @@ fn content_id(file: &str) -> Option<String> {
 /// `<kind>/<ns>:<path>` is `data/<ns>/<kind>/<path>.json`, tags included
 /// (`tags/<ns>:<registry>/<path>`).
 pub fn hides_content(filter: &PackFilter, key: &str) -> bool {
-    if let Some(id) = key.strip_prefix("worldgen/block_state_provider/") {
-        return filter.hides_resource("worldgen/block_state_provider", id, ".json");
+    for kind in CONTENT_WORLDGEN_KINDS {
+        if let Some(id) = key
+            .strip_prefix(kind)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            return filter.hides_resource(kind, id, ".json");
+        }
     }
     key.split_once('/')
         .is_some_and(|(kind, id)| filter.hides_resource(kind, id, ".json"))
@@ -1046,12 +1056,8 @@ impl DataStore {
                 .iter()
                 .copied()
                 .chain(MOB_VARIANT_KINDS)
-                .chain([
-                    "function",
-                    "slot_source",
-                    "tags",
-                    "worldgen/block_state_provider",
-                ])
+                .chain(CONTENT_WORLDGEN_KINDS)
+                .chain(["function", "slot_source", "tags"])
                 .collect();
             load_kinds.sort_unstable();
             for f in pack.list_kinds(&load_kinds) {

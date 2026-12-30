@@ -122,10 +122,19 @@ pub(super) fn bind(
             "potion",
         ],
     );
+    let structures = ids.remove("worldgen/structure");
+    if let Some(structures) = super::load_resources::worldgen_ids(
+        root,
+        overlay,
+        "worldgen/structure",
+        "structures.json",
+        structures,
+    )? {
+        ids.insert("worldgen/structure", structures);
+    }
     // These data-driven registries are not among the holder-set universes.
     for kind in [
         "damage_type",
-        "worldgen/structure",
         "trim_material",
         "trim_pattern",
         "jukebox_song",
@@ -183,8 +192,11 @@ pub(super) fn bind(
                 names.contains(id)
             } else if let Some(names) = universe {
                 names.binary_search_by(|name| name.as_str().cmp(id)).is_ok()
+            } else if let Some(names) = frozen {
+                names.contains(id)
             } else {
-                frozen.is_none_or(|names| names.contains(id))
+                !matches!(kind, "worldgen/biome" | "worldgen/structure")
+                    || !overlay.hides_id(kind, id)
             }
         })?;
         bound.insert(kind, bound_layers(tags));
